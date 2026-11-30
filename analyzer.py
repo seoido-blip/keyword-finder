@@ -6,7 +6,8 @@
   2) keyword_detail         키워드 하나의 상세(기본 정보 탭) — 검색량, 월 발행량, 이번 달 예상 검색량
   3) discover               🏆 황금 키워드 추천 — 연관 키워드 + 2단계 확장 + 비슷한 표현(근처·밥집…)
   4) discover_region        📍 지역 키워드 — 동네·명소 찾기(블로그 함께 언급으로 검증) + 다른 구·군 비교
-  5) run / expand_keywords  예전 방식(여러 시드 → 연관 키워드 표). cli.py 의 --legacy 에서 사용
+  5) discover_place         🏪 업장 키워드 — 업장 이름으로 업종·동네·블로그 특징을 알아내 관련 키워드 추천
+  6) run / expand_keywords  예전 방식(여러 시드 → 연관 키워드 표). cli.py 의 --legacy 에서 사용
 
 핵심 지표 (블랙키위 방식, 모두 '한 달' 기준)
   월간 검색량  = PC + 모바일 (검색광고 API, 최근 30일)
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import calendar
 import math
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
@@ -28,7 +30,8 @@ from typing import Callable
 import pandas as pd
 
 from naver_api import OpenApiClient, SearchAdClient
-from region import extract_neighborhoods, keyword_forms, parse_region, region_label, sibling_keywords
+from region import (GENERIC, SIDO_ALIASES, _short, extract_neighborhoods, keyword_forms, parse_region, region_label,
+                    sibling_keywords)
 
 
 def grade(saturation: float, recent_mode: bool) -> str:
@@ -632,3 +635,240 @@ def discover_region(
     df["추천점수"] = [recommend_score(v, s, count_recent) for v, s in zip(df["월간 검색량"], df["포화지수(%)"])]
     return {"region": r, "df": df.sort_values("추천점수", ascending=False).reset_index(drop=True),
             "rejected": rejected, "metrics": getattr(verify_neighborhoods, "last_metrics", [])}
+
+
+# ---------------------------------------------------------------------------
+# 업장 키워드: '부산 해운대 스미스씨네농장' → 그 업장과 관련 있는 지역·업종·특징 키워드
+# ---------------------------------------------------------------------------
+
+_TAG = re.compile(r"<[^>]+>")
+
+# 업장 이름 뒤에 붙여 검색하는 말 (업장 이름 키워드)
+BRAND_SUFFIXES = ["메뉴", "가격", "후기", "주차", "예약", "위치", "웨이팅", "영업시간"]
+
+# 네이버 지역 검색 업종(category) → 사람들이 검색할 때 쓰는 대표 업종어 (앞에서부터 먼저 맞는 것)
+PLACE_GROUPS = [
+    (("카페", "디저트", "베이커리", "제과", "빵"), "카페"),
+    (("숙박", "펜션", "호텔", "모텔", "게스트하우스", "캠핑", "글램핑", "리조트"), "숙소"),
+    (("술집", "주점", "이자카야", "포장마차", "호프", "와인", "바(BAR)"), "술집"),
+    (("미용", "헤어"), "미용실"),
+    (("병원", "의원", "치과", "한의원", "피부과"), "병원"),
+    (("음식점", "식당", "요리", "한식", "양식", "중식", "일식", "분식", "뷔페", "고기", "육류", "해산물"), "맛집"),
+    (("여행", "명소", "관광", "공원", "테마파크", "체험", "농장", "박물관", "전시"), "가볼만한곳"),
+]
+
+# 블로그 글에서 '업장 특징'으로 셀 단어들 (메뉴·분위기·상황). 위치를 뜻하는 말은 뺀다.
+_NOT_TOPIC = {"주변", "내주변", "근처", "내근처", "동네", "우리동네", "요즘", "근교", "전국", "국내", "서울근교", "지역",
+              "시내", "시외", "현재위치", "여기", "유명한", "맛있는", "인생", "숨은", "줄서는", "회", "바", "룸", "앞"}
+TOPIC_VOCAB = sorted(
+    (GENERIC | set(CATEGORY_SYNONYMS) | {w for ws in CATEGORY_SYNONYMS.values() for w in ws}
+     | {"오션뷰", "바다뷰", "뷰맛집", "루프탑", "테라스", "키즈", "키즈카페", "아이랑", "애견동반", "반려견동반",
+        "스테이크", "수제버거", "버거", "와인", "농장", "체험", "가볼만한곳", "데이트코스", "기념일", "분위기좋은"})
+    - _NOT_TOPIC,
+    key=len, reverse=True,
+)
+
+
+def _clean(s: str) -> str:
+    return _TAG.sub("", s or "").replace("&amp;", "&")
+
+
+def place_category_words(category: str) -> list[str]:
+    """'음식점>이탈리아음식' → ['맛집', '이탈리아음식'] / '카페,디저트>베이커리' → ['카페', '디저트', '베이커리']"""
+    parts = [p.strip() for p in re.split(r"[>,]", category or "") if p.strip()]
+    base = next((word for keys, word in PLACE_GROUPS if any(k in p for p in parts for k in keys)), None)
+    out = [base] if base else []
+    for p in parts:
+        w = _norm(p).replace("전문점", "").replace("요리", "")
+        if 2 <= len(w) <= 8 and w not in ("음식점", "식당", "여행", "명소", "숙박") and w not in out:
+            out.append(w)
+    return out
+
+
+def _dong_of(address: str) -> str | None:
+    """'부산광역시 해운대구 우동 1234' → '우동' ('중1동' → '중동', '종로1가' → '종로')"""
+    for t in (address or "").split()[1:]:
+        if re.fullmatch(r"[가-힣]+\d*(동|읍|면|가)", t) and not t.endswith(("시", "군", "구")):
+            return re.sub(r"\d*가$", "", t) if t.endswith("가") else re.sub(r"\d+", "", t)
+    return None
+
+
+def find_place(api: OpenApiClient, query: str, name: str) -> dict | None:
+    """네이버 지역 검색으로 업장을 찾아 업종·주소·동네를 돌려준다. 이름이 맞는 업장이 없으면 None."""
+    items = api.local_search(query)
+    if not items and _norm(query) != _norm(name):
+        items = api.local_search(name)
+    n = _norm(name)
+    for it in items:
+        title = _clean(it.get("title"))
+        t = _norm(title)
+        if n and t and (n in t or t in n):
+            addr = it.get("address") or it.get("roadAddress") or ""
+            pr = parse_region(addr) or {}
+            return {"title": title, "category": it.get("category", ""), "address": addr,
+                    "road_address": it.get("roadAddress", ""), "sido": pr.get("sido"), "gu": pr.get("gu"),
+                    "dong": _dong_of(it.get("address", "")), "link": it.get("link", "")}
+    return None
+
+
+def place_topics(api: OpenApiClient, name: str, limit: int = 8) -> tuple[list[tuple[str, int]], int]:
+    """
+    업장 이름이 들어간 블로그 글(정확도순 최대 100개)에서 함께 자주 나오는 메뉴·분위기 단어를 센다.
+    → [('브런치', 31), ('파스타', 22), ...], 이름이 실제로 나온 글 수
+    """
+    n = _norm(name)
+    docs = []
+    for it in api.blog_items(name, 100):
+        d = _norm(_clean(f"{it.get('title', '')} {it.get('description', '')}"))
+        if n in d:
+            docs.append(d.replace(n, " "))
+    if not docs:
+        return [], 0
+    need = max(2, len(docs) // 10)  # 글 10개 중 1개 이상에 나와야 특징으로 본다
+    counts = {w: sum(w in d for d in docs) for w in TOPIC_VOCAB}
+    ranked = sorted(((w, c) for w, c in counts.items() if c >= need), key=lambda x: x[1], reverse=True)
+    # 짧은 단어가 더 긴 특징어 안에 들어 있기만 하면(카페 ⊂ 브런치카페) 긴 쪽만 남긴다
+    out: list[tuple[str, int]] = []
+    for w, c in ranked:
+        if not any(w in o and c <= oc for o, oc in out):
+            out.append((w, c))
+    return out[:limit], len(docs)
+
+
+def _category_like(text: str) -> bool:
+    t = _norm(text)
+    return any(w in t for w in TOPIC_VOCAB if len(w) >= 2)
+
+
+def _only_category_words(text: str) -> bool:
+    """'브런치카페', '가성비맛집' 처럼 업종·특징 단어만으로 이뤄졌으면 True ('스미스씨네농장'은 False)"""
+    t = _norm(text)
+    for w in TOPIC_VOCAB + ["추천", "베스트", "best", "순위"]:
+        t = t.replace(w, "")
+    return len(t) <= 1
+
+
+def looks_like_place(query: str) -> bool:
+    """'부산 해운대 스미스씨네농장' 처럼 지역 뒤가 업종이 아니라 업장 이름으로 보이면 True"""
+    r = parse_region(query)
+    return bool(r and r["category"] and len(r["category"]) >= 2 and not _only_category_words(r["category"]))
+
+
+def _gu_word(gu: str) -> str:
+    """'해운대구' → '해운대', '포항시' → '포항', '동구' → '동구'"""
+    return gu[:-1] if gu.endswith("구") and len(gu) >= 4 else _short(gu)
+
+
+def discover_place(
+    ad: SearchAdClient,
+    api: OpenApiClient,
+    query: str,
+    min_volume: int = 30,
+    max_check: int = 60,
+    count_recent: bool = True,
+    progress=None,
+) -> dict:
+    """
+    업장 이름(+지역)으로 그 업장 블로그·플레이스 글에 쓰기 좋은 키워드를 찾는다.
+      1) 네이버 지역 검색 → 업종(양식·카페 …), 주소(구·동네)
+      2) 업장 이름이 나온 블로그 글 → 함께 자주 나오는 메뉴·분위기 단어(브런치·파스타·오션뷰 …)
+      3) 지역(해운대·우동) × 업종·특징 + 업장 이름(메뉴·주차 …) 키워드의 검색량 조회
+      4) 발행량·포화지수·추천점수
+    """
+    r = parse_region(query)
+    name = _norm(r["category"]) if r and r["category"] else _norm(query)
+    out: dict = {"query": query, "name": name, "place": None, "local_error": None, "topics": [], "docs": 0,
+                 "words": [], "region": None, "df": pd.DataFrame(), "info": {}}
+    if not name:
+        return out
+
+    try:
+        place = find_place(api, query, name)
+    except Exception as e:  # 지역 검색 API 를 추가하지 않은 경우 등 → 블로그만으로 계속
+        place, out["local_error"] = None, str(e)[:200]
+    out["place"] = place
+
+    sido = (r or {}).get("sido") or (place or {}).get("sido")
+    gu = (r or {}).get("gu") or ((place or {}).get("gu") if (place or {}).get("sido") == sido else None)
+    dong = (place or {}).get("dong")
+    if dong and (dong in GENERIC or len(dong) < 2):  # '우동'처럼 메뉴 이름과 같은 동네는 헷갈려서 뺀다
+        dong = None
+    if sido:
+        out["region"] = {"sido": sido, "gu": gu, "dong": dong}
+
+    try:
+        topics, ndocs = place_topics(api, name)
+    except Exception:
+        topics, ndocs = [], 0
+    out["topics"], out["docs"] = topics, ndocs
+
+    cat_words = place_category_words((place or {}).get("category", ""))
+    words = list(dict.fromkeys(cat_words + [w for w, _ in topics]))[:14]
+    if not words:
+        words = ["맛집", "카페", "가볼만한곳"]
+    out["words"] = words
+    base_set = set(cat_words)
+
+    # 키워드 후보 만들기
+    hints: list[str] = []
+    kind: dict[str, str] = {}
+
+    def add(k: str, label: str):
+        k = _norm(k)
+        if k and k not in kind:
+            kind[k] = label
+            hints.append(k)
+
+    loc_names: list[str] = []
+    if sido:
+        for w in words:
+            for f in keyword_forms(sido, gu, w):
+                add(f, "지역+업종" if w in base_set else "지역+특징")
+        loc_names = list(SIDO_ALIASES.get(sido, [sido]))
+        if gu:
+            loc_names += [gu, _gu_word(gu)]
+    if dong:
+        for w in words[:6]:
+            add(f"{dong}{w}", "동네+업종" if w in base_set else "동네+특징")
+        loc_names.append(dong)
+    add(name, "업장 이름")
+    for s in BRAND_SUFFIXES:
+        add(f"{name}{s}", "업장 이름")
+    if gu:
+        add(f"{_gu_word(gu)}{name}", "업장 이름")
+
+    rows: dict[str, dict] = {}
+    _lookup(ad, hints, rows)
+    # 연관 키워드도 넓게: 업장 이름 + 대표 지역 업종 키워드
+    seeds = [name] + [h for h in hints if kind[h] == "지역+업종"][:4]
+    _lookup(ad, seeds, rows)
+
+    loc_names = sorted({_norm(x) for x in loc_names if x}, key=len, reverse=True)
+    picked = []
+    for k, row in rows.items():
+        label = kind.get(k)
+        if label is None:  # 연관 키워드로 들어온 것은 관련 있을 때만
+            if name in k:
+                label = "업장 이름"
+            elif any(loc in k for loc in loc_names) and (any(_norm(w) in k for w in words) or _category_like(k)):
+                label = "연관 키워드"
+            else:
+                continue
+        vol = row["월간 검색량"]
+        if (label == "업장 이름" and vol >= 10) or vol >= min_volume:
+            picked.append({**row, "구분": label})
+
+    out["info"] = {"hints": len(hints), "collected": len(rows), "picked": len(picked)}
+    if not picked:
+        return out
+    df = pd.DataFrame(picked).drop_duplicates("키워드")
+    brand = df[df["구분"] == "업장 이름"].sort_values("월간 검색량", ascending=False).head(10)
+    rest = df[df["구분"] != "업장 이름"].sort_values("월간 검색량", ascending=False).head(max_check)
+    df = pd.concat([brand, rest]).reset_index(drop=True)
+    df["시드"] = False
+    df = enrich_with_documents(api, df, count_recent, True, progress=progress)
+    out["info"]["failed"] = df.loc[df["오류"].notna(), "키워드"].tolist()
+    df = df[df["오류"].isna()].copy()
+    df["추천점수"] = [recommend_score(v, s, count_recent) for v, s in zip(df["월간 검색량"], df["포화지수(%)"])]
+    out["df"] = df.sort_values("추천점수", ascending=False).reset_index(drop=True)
+    return out

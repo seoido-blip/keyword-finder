@@ -21,7 +21,7 @@ import storage as _st
 for _m in (_na, _cf, _rg, _an, _st):
     importlib.reload(_m)
 
-from analyzer import discover, discover_region, keyword_detail, sat_level
+from analyzer import discover, discover_place, discover_region, keyword_detail, looks_like_place, sat_level
 from region import parse_region, region_label
 from config import load_env, save_env
 from naver_api import OpenApiClient, SearchAdClient
@@ -373,7 +373,11 @@ if submitted:
     st.session_state["run_disc"] = auto_disc
     st.session_state["reg_out"] = None
     st.session_state["reg_opts"] = None
-    st.session_state["run_reg"] = auto_reg
+    is_place = looks_like_place(query.strip())
+    st.session_state["run_reg"] = auto_reg and not is_place  # 업장 이름이면 지역 키워드 대신 업장 키워드
+    st.session_state["place_out"] = None
+    st.session_state["place_opts"] = None
+    st.session_state["run_place"] = is_place
 
 detail = st.session_state.get("detail")
 if not detail:
@@ -381,7 +385,8 @@ if not detail:
     st.stop()
 
 row = detail["row"]
-tab1, tab2, tab4, tab3 = st.tabs(["기본 정보", "🏆 황금 키워드 추천", "📍 지역 키워드", "트렌드 분석"])
+tab1, tab2, tab4, tab5, tab3 = st.tabs(["기본 정보", "🏆 황금 키워드 추천", "📍 지역 키워드", "🏪 업장 키워드",
+                                        "트렌드 분석"])
 
 # ---------------------------------------------------------------- 탭1: 기본 정보
 with tab1:
@@ -539,6 +544,9 @@ with tab4:
     reg = parse_region(detail["keyword"])
     if reg and not reg["category"]:
         st.info("지역 뒤에 업종을 붙여 검색해 주세요. 예) ‘대구 동구 맛집’, ‘수성구 카페’, ‘팔공산 맛집’")
+    elif looks_like_place(detail["keyword"]):
+        st.info(f"‘{reg['category']}’은(는) 업종이 아니라 **업장 이름**으로 보여요. "
+                "옆의 **🏪 업장 키워드** 탭에서 이 업장에 맞는 키워드를 확인하세요.")
     else:
         if reg:
             st.caption(f"📍 인식된 지역: **{region_label(reg)}** · 업종: **{reg['category']}**")
@@ -624,6 +632,99 @@ with tab4:
                                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
                 st.caption("※ 동네·명소는 네이버 연관 키워드에서 골라낸 뒤, 블로그에서 ‘지역+동네’가 함께 언급되는 횟수로 "
                            "내 지역 것인지 확인했습니다. 경계에 걸친 곳은 섞이거나 빠질 수 있습니다.")
+
+# ---------------------------------------------------------------- 탭5: 업장 키워드
+with tab5:
+    popts = (detail["keyword"], min_volume, max_keywords, count_recent)
+    pfresh = st.session_state.get("place_out") is not None and st.session_state.get("place_opts") == popts
+    if not pfresh:
+        run_now = st.session_state.pop("run_place", False)
+        if st.button("🏪 업장 키워드 찾기", type="primary") or run_now:
+            bar = st.progress(0.0, text="업장 정보·블로그 글 확인 중… (30초~2분)")
+            try:
+                pout = cached("place", popts, lambda: remembered(discover_place(
+                    SearchAdClient(ad_key, ad_secret, ad_cid), OpenApiClient(cid, csec, provider),
+                    detail["keyword"], min(min_volume, 30), max_keywords, count_recent,
+                    progress=lambda d, t: bar.progress(d / t, text=f"발행량 조회 중… {d}/{t}"),
+                ), lambda v: _st.rows_from_table(
+                    "업장 키워드", detail["keyword"], v.get("df"),
+                    region_label(v["region"]) if v.get("region") else None)))
+            except Exception as e:
+                bar.empty()
+                st.error(f"오류: {type(e).__name__} {e}")
+                st.stop()
+            bar.empty()
+            st.session_state["place_out"], st.session_state["place_opts"] = pout, popts
+            st.rerun()
+        else:
+            st.caption("검색창에 **지역 + 업장 이름**(예: ‘부산 해운대 스미스씨네농장’)을 넣으면, 그 업장의 업종·위치와 "
+                       "블로그 후기에 자주 나오는 메뉴·분위기를 찾아 블로그·플레이스 글에 쓰기 좋은 키워드를 추천합니다.")
+
+    pout = st.session_state.get("place_out")
+    if pfresh and pout is not None:
+        place, preg = pout.get("place"), pout.get("region")
+        if place:
+            st.success(f"🏪 **{place['title']}** · {place['category'] or '업종 정보 없음'} · "
+                       f"{place['road_address'] or place['address']}")
+        elif pout.get("local_error"):
+            st.warning("네이버 **지역 검색** API를 쓸 수 없어 업종·주소는 건너뛰고 블로그 글만으로 찾았습니다. "
+                       "네이버 클라우드 API HUB의 Application에 ‘검색 > 지역’을 추가하면 더 정확해집니다.")
+        else:
+            st.info(f"네이버 지역 검색에서 ‘{pout['name']}’ 업장을 찾지 못해 블로그 글만으로 찾았습니다. "
+                    "업장 이름을 네이버 지도에 나오는 그대로 적어 보세요.")
+        if preg:
+            where = " ".join(x for x in [preg["sido"], preg["gu"], preg.get("dong")] if x)
+            st.caption(f"📍 위치: **{where}**")
+        else:
+            st.caption("📍 위치를 알 수 없어 지역 키워드는 만들지 못했습니다. ‘부산 해운대 업장이름’처럼 지역을 함께 넣어 주세요.")
+
+        if pout.get("topics"):
+            st.markdown("#### 📝 후기에 자주 나오는 특징")
+            st.caption(f"‘{pout['name']}’이(가) 나오는 블로그 글 {pout['docs']}개에서 함께 자주 쓰인 단어 (글 수)")
+            chips = "".join(f'<span class="kf-chip">{escape(w)}<b>{c}</b></span>' for w, c in pout["topics"])
+            st.markdown(f'<div class="kf-chips">{chips}</div>', unsafe_allow_html=True)
+
+        pdf = pout["df"]
+        if pdf.empty:
+            st.info("검색량이 있는 관련 키워드를 찾지 못했습니다. 왼쪽 ‘최소 월간 검색량’을 낮춰 보세요.")
+        else:
+            gen = pdf[pdf["구분"] != "업장 이름"]
+            if not gen.empty:
+                st.markdown("#### 🏆 이 업장 글에 쓰기 좋은 키워드 TOP 12")
+                st.caption("지역 × 업종·특징 키워드 중 **찾는 사람은 많은데 글은 적은** 순서 · 모든 숫자는 한 달 기준 · "
+                           "* 표시 = 글이 많아 발행 속도로 추정")
+                st.markdown(rec_cards(gen.head(12).to_dict("records")), unsafe_allow_html=True)
+            brand = pdf[pdf["구분"] == "업장 이름"].sort_values("월간 검색량", ascending=False)
+            if not brand.empty:
+                st.markdown("#### 🔎 업장 이름으로 검색하는 키워드")
+                st.caption("이미 업장을 아는 손님이 찾는 키워드예요. 제목이나 본문에 함께 넣어 두면 좋아요.")
+                st.dataframe(brand[["키워드"] + MONTH_COLS], use_container_width=True, hide_index=True,
+                             column_config=MONTH_CFG)
+
+            s1, s2 = st.columns([4, 1])
+            pick_kw = s1.selectbox("업장 키워드 자세히 보기", pdf["키워드"].tolist(), label_visibility="collapsed",
+                                   key="place_pick")
+            if s2.button("🔎 상세 분석", use_container_width=True, key="place_go"):
+                st.session_state["pending_query"] = pick_kw
+                st.rerun()
+
+            st.markdown("#### 전체 후보")
+            cols = ["추천점수", "경쟁도", "구분", "키워드"] + MONTH_COLS + ["광고 경쟁"]
+            full = pdf[[c for c in cols if c in pdf.columns]]
+            st.dataframe(full, use_container_width=True, hide_index=True, height=480, column_config=MONTH_CFG)
+            buf = io.BytesIO()
+            full.to_excel(buf, index=False, sheet_name="업장키워드")
+            st.download_button("⬇️ 업장 키워드 엑셀 다운로드", buf.getvalue(), f"{detail['keyword']}_업장키워드.xlsx",
+                               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            with st.expander("ℹ️ 어떻게 찾나요?"):
+                st.markdown(
+                    "1. **네이버 지역 검색**으로 업장의 업종(예: 양식)과 주소(구·동네)를 확인합니다.\n"
+                    "2. 업장 이름이 들어간 **블로그 글 최대 100개**에서 함께 자주 나오는 메뉴·분위기 단어(브런치, 오션뷰 …)를 셉니다.\n"
+                    "3. **지역 × 업종·특징**(해운대브런치, 해운대양식 …)과 **업장 이름 키워드**(업장명 메뉴·주차 …)의 "
+                    "검색량을 조회하고, 관련 있는 연관 키워드도 함께 모읍니다.\n"
+                    "4. 최근 30일 발행량으로 포화지수를 계산해 **추천점수** 순으로 보여줍니다.\n"
+                    "- 구분: 지역+업종 · 지역+특징 · 동네+업종/특징 · 연관 키워드 · 업장 이름"
+                )
 
 # ---------------------------------------------------------------- 탭3: 트렌드
 with tab3:

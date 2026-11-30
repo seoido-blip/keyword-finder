@@ -188,6 +188,60 @@ def test_region_verification():
     assert "동성로" in out["rejected"]
 
 
+def test_place_keywords():
+    """'부산 해운대 스미스씨네농장' → 업종(양식)·블로그 특징(브런치·파스타)으로 지역 키워드를 만든다."""
+    assert analyzer.looks_like_place("부산 해운대 스미스씨네농장")
+    assert not analyzer.looks_like_place("부산 해운대 맛집") and not analyzer.looks_like_place("대구 동구 브런치카페")
+    assert analyzer.place_category_words("음식점>양식") == ["맛집", "양식"]
+
+    vol = {"해운대맛집": (5000, 40000), "부산해운대구맛집": (300, 2000), "해운대구맛집": (200, 1500),
+           "해운대양식": (100, 900), "해운대브런치": (800, 7000), "해운대파스타": (300, 2500),
+           "중동맛집": (50, 400), "스미스씨네농장": (40, 300), "스미스씨네농장메뉴": (2, 3),
+           "해운대오션뷰맛집": (150, 1200), "서면맛집": (9000, 50000), "해운대": (30000, 200000)}
+    rel = {"해운대맛집": ["해운대맛집", "해운대오션뷰맛집", "서면맛집", "해운대"]}
+    fake = FakeNaver(vol, rel, blog_total=lambda q: 3000, recent={k: 1 for k in vol})
+
+    class S(FakeNaver):
+        def get(self, url, params=None, headers=None, timeout=None):
+            if "local" in url:
+                assert params["sort"] == "random"
+                return R({"items": [{"title": "<b>스미스씨네농장</b>", "category": "음식점>양식",
+                                     "address": "부산광역시 해운대구 중1동 1234", "roadAddress": "부산 해운대구 달맞이길 1"}]})
+            if "blog" in url and params.get("display") == 100 and params.get("sort") == "sim":
+                posts = ["스미스씨네농장 브런치 파스타 후기", "해운대 스미스씨네농장 브런치 맛집", "스미스씨네농장 파스타 데이트",
+                         "다른 가게 이야기", "스미스씨네농장 브런치"]
+                return R({"total": 5, "items": [{"title": t, "description": ""} for t in posts]})
+            return fake.get(url, params, headers, timeout)
+
+    s = S(vol, rel, blog_total=lambda q: 3000)
+    out = analyzer.discover_place(SearchAdClient("k", "s", "1", session=s), OpenApiClient("i", "c", session=s),
+                                  "부산 해운대 스미스씨네농장", min_volume=50)
+    assert out["name"] == "스미스씨네농장"
+    assert out["place"]["category"] == "음식점>양식" and out["region"]["gu"] == "해운대구"
+    assert out["region"]["dong"] == "중동"
+    topics = dict(out["topics"])
+    assert "브런치" in topics and "파스타" in topics and out["docs"] == 4  # 이름 없는 글은 세지 않는다
+    df = out["df"].set_index("키워드")
+    for k in ["해운대맛집", "해운대브런치", "해운대파스타", "해운대오션뷰맛집", "스미스씨네농장", "중동맛집"]:
+        assert k in df.index, k
+    assert "서면맛집" not in df.index  # 다른 동네 연관 키워드는 뺀다
+    assert "스미스씨네농장메뉴" not in df.index  # 업장 이름 키워드도 검색량 10 미만은 뺀다
+    assert df.loc["해운대브런치", "구분"] == "지역+특징" and df.loc["해운대맛집", "구분"] == "지역+업종"
+    assert df.loc["해운대오션뷰맛집", "구분"] == "연관 키워드"
+
+    # 지역 검색 API 를 못 써도(401 등) 블로그 특징만으로 계속 동작해야 한다
+    class NoLocal(S):
+        def get(self, url, params=None, headers=None, timeout=None):
+            if "local" in url:
+                return R({}, 401)
+            return super().get(url, params, headers, timeout)
+    s2 = NoLocal(vol, rel, blog_total=lambda q: 3000)
+    out2 = analyzer.discover_place(SearchAdClient("k", "s", "1", session=s2), OpenApiClient("i", "c", session=s2),
+                                   "부산 해운대 스미스씨네농장", min_volume=50)
+    assert out2["place"] is None and out2["local_error"]
+    assert "해운대브런치" in set(out2["df"]["키워드"])
+
+
 def test_scoring():
     good = analyzer.recommend_score(39220, 2.19, True)
     bad = analyzer.recommend_score(39220, 300, True)

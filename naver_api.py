@@ -121,6 +121,7 @@ class OpenApiClient:
             "base": "https://naverapihub.apigw.ntruss.com",
             "blog": "/search/v1/blog",
             "cafearticle": "/search/v1/cafearticle",
+            "local": "/search/v1/local",
             "trend": "/search-trend/v1/search",
             "id_header": "X-NCP-APIGW-API-KEY-ID",
             "secret_header": "X-NCP-APIGW-API-KEY",
@@ -129,6 +130,7 @@ class OpenApiClient:
             "base": "https://openapi.naver.com",
             "blog": "/v1/search/blog.json",
             "cafearticle": "/v1/search/cafearticle.json",
+            "local": "/v1/search/local.json",
             "trend": "/v1/datalab/search",
             "id_header": "X-Naver-Client-Id",
             "secret_header": "X-Naver-Client-Secret",
@@ -170,6 +172,18 @@ class OpenApiClient:
 
     def cafe_total(self, query: str) -> int:
         return int(self._search("cafearticle", query).get("total", 0))
+
+    def blog_items(self, query: str, display: int = 100) -> list[dict]:
+        """정확도순 블로그 글(제목·요약). 업장 이름과 함께 자주 쓰이는 단어를 찾을 때 쓴다."""
+        return self._search("blog", query, display=display).get("items", [])
+
+    def local_search(self, query: str, display: int = 5) -> list[dict]:
+        """
+        지역(업장) 검색: 업장 이름, 업종(category 예: '음식점>양식'), 지번·도로명 주소.
+        API HUB 에서는 Application 에 '검색 > 지역' 이 추가돼 있어야 한다. (최대 5개)
+        """
+        # 지역 검색의 정확도순은 'random' (블로그의 'sim' 을 보내면 오류)
+        return self._search("local", query, display=min(display, 5), sort="random").get("items", [])
 
     def blog_recent_count(self, query: str, days: int = 30, max_pages: int = 10) -> tuple[int, bool]:
         """

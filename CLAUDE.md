@@ -3,12 +3,13 @@
 사용자는 한국어로 소통하는 비개발자 마케터다. **설명과 화면 문구는 쉬운 한국어로 쓴다.** 수정하면 반드시 `python tests/test_all.py`를 돌린다.
 
 ## 구조
-- `app.py` — Streamlit 화면. 탭 4개(기본 정보 / 🏆 황금 키워드 추천 / 📍 지역 키워드 / 트렌드 분석)
+- `app.py` — Streamlit 화면. 탭 5개(기본 정보 / 🏆 황금 키워드 추천 / 📍 지역 키워드 / 🏪 업장 키워드 / 트렌드 분석)
 - `analyzer.py` — 분석 로직 (화면과 분리, `cli.py`와 함께 씀)
   - `enrich_with_documents`: 월 발행량·포화지수·경쟁도
   - `keyword_detail`: 기본 정보 + 이번 달 예상 검색량
   - `discover`: 황금 키워드
   - `discover_region`: 지역 키워드
+  - `discover_place`: 업장 키워드 ('부산 해운대 스미스씨네농장' → 업종·동네·후기 특징으로 키워드 추천)
 - `naver_api.py` — `SearchAdClient`(검색광고 keywordstool, HMAC 서명) / `OpenApiClient`(블로그·카페 검색, 검색어 트렌드)
 - `region.py` — 시·도 → 시·군·구 표(2026 기준, 대구 군위군·인천 제물포/영종/검단구 포함), `parse_region`, `extract_neighborhoods`
 - `config.py` — `.env` 읽기/쓰기 (로컬 전용). `save_env`는 `SUPABASE_*`처럼 화면에서 안 다루는 줄을 지우지 않는다.
@@ -49,6 +50,13 @@
   - 17개 시·도 중 '시도 X'가 가장 많고, 단독 대비 15% 이상이며, 2위의 1.3배 이상이어야 채택한다.
   - 구도 같은 방식으로 정한다 (예: 팔공산 → 대구 동구).
 - **비슷한 표현**: `CATEGORY_SYNONYMS`, `LOCATION_MODIFIERS`, `SUFFIX_MODIFIERS`. 업종을 추가할 때는 여기를 고친다.
+- **업장 키워드** (`discover_place`):
+  - `looks_like_place`: 지역 뒤 글자에서 업종·특징 단어(`TOPIC_VOCAB`)를 지우고 2자 이상 남으면 업장 이름으로 본다. 이때는 지역 키워드 대신 업장 키워드를 자동 실행한다.
+  - 네이버 **지역 검색**(`local_search`, API HUB `/search/v1/local`, 정렬은 `random`)으로 업종·주소·동네를 얻는다. API가 없거나 실패해도 블로그만으로 계속한다.
+  - 업장 이름이 실제로 들어간 블로그 글(정확도순 100개)에서 `TOPIC_VOCAB` 단어를 글 10개 중 1개 이상 나온 것만 특징으로 쓴다.
+  - 후보 = 지역 형태(`keyword_forms`) × (업종어 + 특징어) + 동네×단어 + 업장명(+메뉴·주차…). 연관 키워드는 내 지역 이름과 업종·특징 단어가 함께 있을 때만 넣는다.
+  - '우동'처럼 메뉴 이름과 같은 동네(`GENERIC`)는 뺀다. 업장 이름 키워드는 검색량 10 이상, 나머지는 최소 검색량(최대 30) 이상.
+  - **실제 키로는 아직 확인하지 못했다.** 실데이터로 맞춘 기준이 아니다.
 
 ## Streamlit 주의점 (실제로 겪은 문제)
 - **진행 막대는 메인 스레드에서만 갱신한다.** ThreadPoolExecutor 안에서 `bar.progress`를 부르면 빈 메시지 예외가 난다.

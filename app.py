@@ -635,7 +635,11 @@ with tab4:
 
 # ---------------------------------------------------------------- 탭5: 업장 키워드
 with tab5:
-    popts = (detail["keyword"], min_volume, max_keywords, count_recent)
+    menu_text = st.text_input("🍝 판매 메뉴 (선택)", key="place_menus",
+                              placeholder="예: 파스타, 스테이크, 리조또 — 쉼표로 구분. 비워 두면 후기에서 자동으로 찾아요")
+    user_menus = tuple(m.strip() for m in menu_text.replace("·", ",").split(",") if m.strip())
+    # 계산 방식(PLACE_VERSION)이 바뀌면 6시간 저장 결과 대신 새로 계산한다
+    popts = (detail["keyword"], min_volume, max_keywords, count_recent, user_menus, _an.PLACE_VERSION)
     pfresh = st.session_state.get("place_out") is not None and st.session_state.get("place_opts") == popts
     if not pfresh:
         run_now = st.session_state.pop("run_place", False)
@@ -645,7 +649,8 @@ with tab5:
                 pout = cached("place", popts, lambda: remembered(discover_place(
                     SearchAdClient(ad_key, ad_secret, ad_cid), OpenApiClient(cid, csec, provider),
                     detail["keyword"], min(min_volume, 30), max_keywords, count_recent,
-                    progress=lambda d, t: bar.progress(d / t, text=f"발행량 조회 중… {d}/{t}"),
+                    progress=lambda d, t: bar.progress(d / t, text=f"주변 명소 확인·발행량 조회 중… {d}/{t}"),
+                    menus=list(user_menus),
                 ), lambda v: _st.rows_from_table(
                     "업장 키워드", detail["keyword"], v.get("df"),
                     region_label(v["region"]) if v.get("region") else None)))
@@ -711,10 +716,30 @@ with tab5:
         if pdf.empty:
             st.info("검색량이 있는 관련 키워드를 찾지 못했습니다. 왼쪽 ‘최소 월간 검색량’을 낮춰 보세요.")
         else:
+            menus_found = pout.get("menus") or []
+            if not menus_found:
+                st.info("후기에서 판매 메뉴를 찾지 못했어요. 위 **🍝 판매 메뉴** 칸에 ‘파스타, 스테이크’처럼 직접 넣고 다시 찾아 주세요.")
+            elif "메뉴" in pdf.columns:
+                src = pout.get("menu_source", {})
+                st.markdown("#### 🍝 메뉴별로 주변에서 많이 찾는 키워드")
+                st.caption("판매 메뉴: " + " · ".join(f"**{m}**({src.get(m, '')})" for m in menus_found)
+                           + " — 메뉴 × 구·동네·주변 명소 키워드와 네이버 연관 키워드 중 검색량이 있는 것")
+                mdf = pdf[pdf["메뉴"] != ""]
+                if mdf.empty:
+                    st.caption("메뉴가 들어간 키워드 중 검색량이 최소 기준 이상인 것이 없어요.")
+                else:
+                    st.markdown(rec_cards(mdf.head(12).to_dict("records")), unsafe_allow_html=True)
+                    for m in menus_found:
+                        one = mdf[mdf["메뉴"] == m].sort_values("월간 검색량", ascending=False)
+                        if one.empty:
+                            continue
+                        with st.expander(f"🍽️ {m} 키워드 {len(one)}개 (검색량 순)"):
+                            st.dataframe(one[["추천점수", "경쟁도", "구분", "키워드"] + MONTH_COLS],
+                                         use_container_width=True, hide_index=True, column_config=MONTH_CFG)
             gen = pdf[pdf["구분"] != "업장 이름"]
             if not gen.empty:
-                st.markdown("#### 🏆 이 업장 글에 쓰기 좋은 키워드 TOP 12")
-                st.caption("지역 × 업종·특징 키워드 중 **찾는 사람은 많은데 글은 적은** 순서 · 모든 숫자는 한 달 기준 · "
+                st.markdown("#### 🏆 이 업장 글에 쓰기 좋은 키워드 TOP 12 (전체)")
+                st.caption("메뉴·지역·업종·특징 키워드를 모두 합쳐 **찾는 사람은 많은데 글은 적은** 순서 · 모든 숫자는 한 달 기준 · "
                            "* 표시 = 글이 많아 발행 속도로 추정")
                 st.markdown(rec_cards(gen.head(12).to_dict("records")), unsafe_allow_html=True)
             brand = pdf[pdf["구분"] == "업장 이름"].sort_values("월간 검색량", ascending=False)
@@ -732,7 +757,7 @@ with tab5:
                 st.rerun()
 
             st.markdown("#### 전체 후보")
-            cols = ["추천점수", "경쟁도", "구분", "키워드"] + MONTH_COLS + ["광고 경쟁"]
+            cols = ["추천점수", "경쟁도", "구분", "메뉴", "키워드"] + MONTH_COLS + ["광고 경쟁"]
             full = pdf[[c for c in cols if c in pdf.columns]]
             st.dataframe(full, use_container_width=True, hide_index=True, height=480, column_config=MONTH_CFG)
             buf = io.BytesIO()
@@ -748,8 +773,10 @@ with tab5:
                     "5. **지역·동네·주변 명소 × 업종·특징**과 **업장 이름 키워드**(업장명 메뉴·주차 …)의 "
                     "검색량을 조회하고, 관련 있는 연관 키워드도 함께 모읍니다.\n"
                     "6. 최근 30일 발행량으로 포화지수를 계산해 **추천점수** 순으로 보여줍니다.\n"
-                    "- 구분: 지역+업종 · 지역+특징 · 지역+비슷한 업장 특징 · 동네+업종/특징 · 주변 동네·명소 · "
-                    "연관 키워드 · 업장 이름"
+                    "- **메뉴**: 직접 넣은 메뉴와 후기에 자주 나온 메뉴로 ‘해운대파스타’, ‘달맞이길스테이크’처럼 "
+                    "메뉴 × 구·동네·주변 명소 키워드를 만들고, 그 연관 키워드 중 내 지역이 들어간 것도 모읍니다.\n"
+                    "- 구분: 지역+메뉴 · 동네+메뉴 · 주변 명소+메뉴 · 메뉴 연관 · 지역+업종 · 지역+특징 · "
+                    "지역+비슷한 업장 특징 · 동네+업종/특징 · 주변 동네·명소 · 연관 키워드 · 업장 이름"
                 )
 
 # ---------------------------------------------------------------- 탭3: 트렌드

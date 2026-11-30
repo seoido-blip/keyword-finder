@@ -657,13 +657,25 @@ PLACE_GROUPS = [
     (("여행", "명소", "관광", "공원", "테마파크", "체험", "농장", "박물관", "전시"), "가볼만한곳"),
 ]
 
+# 메뉴 이름 (후기에서 이 단어가 나오면 '판매 메뉴'로 본다)
+MENU_VOCAB = set("""
+파스타 스테이크 리조또 피자 라자냐 뇨끼 샐러드 함박스테이크 수제버거 버거 샌드위치 브런치 에그베네딕트 팬케이크 프렌치토스트
+토마호크 티본 안심 등심 채끝 립아이 바베큐 폭립 감바스 까르보나라 알리오올리오 봉골레 로제파스타 크림파스타 화덕피자
+와인 하이볼 칵테일 맥주 수제맥주 사케 위스키 커피 라떼 아인슈페너 디저트 케이크 크로플 빙수 마카롱 베이글 소금빵 크루아상 타르트 젤라또
+삼겹살 목살 항정살 소고기 한우 갈비 돼지갈비 갈비찜 불고기 오리고기 백숙 닭갈비 치킨 족발 보쌈 곱창 막창 대창 양꼬치
+국밥 돼지국밥 냉면 밀면 칼국수 수제비 해장국 감자탕 순대국 설렁탕 곰탕 육개장 비빔밥 쌈밥 보리밥 한정식 김밥 떡볶이
+초밥 스시 오마카세 사시미 물회 모듬회 대게 킹크랩 조개구이 장어 전복 해물탕 아구찜 해물찜 라멘 우동 소바 돈까스 텐동 규동
+짜장면 짬뽕 탕수육 마라탕 마라샹궈 훠궈 딤섬 쌀국수 분짜 팟타이 커리 타코 부리토 샤브샤브 뷔페
+""".split())
+
 # 블로그 글에서 '업장 특징'으로 셀 단어들 (메뉴·분위기·상황). 위치를 뜻하는 말은 뺀다.
 _NOT_TOPIC = {"주변", "내주변", "근처", "내근처", "동네", "우리동네", "요즘", "근교", "전국", "국내", "서울근교", "지역",
               "시내", "시외", "현재위치", "여기", "유명한", "맛있는", "인생", "숨은", "줄서는", "회", "바", "룸", "앞"}
 TOPIC_VOCAB = sorted(
     (GENERIC | set(CATEGORY_SYNONYMS) | {w for ws in CATEGORY_SYNONYMS.values() for w in ws}
      | {"오션뷰", "바다뷰", "뷰맛집", "루프탑", "테라스", "키즈", "키즈카페", "아이랑", "애견동반", "반려견동반",
-        "스테이크", "수제버거", "버거", "와인", "농장", "체험", "가볼만한곳", "데이트코스", "기념일", "분위기좋은"})
+        "스테이크", "수제버거", "버거", "와인", "농장", "체험", "가볼만한곳", "데이트코스", "기념일", "분위기좋은"}
+     | MENU_VOCAB)
     - _NOT_TOPIC,
     key=len, reverse=True,
 )
@@ -789,6 +801,13 @@ def find_similar_places(api: OpenApiClient, name: str, sido: str, gu: str | None
     return out
 
 
+PLACE_VERSION = 3  # 업장 키워드 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
+
+
+
+_MENU_LABELS = {"지역+메뉴", "동네+메뉴", "주변 명소+메뉴", "메뉴 연관"}
+
+
 def discover_place(
     ad: SearchAdClient,
     api: OpenApiClient,
@@ -797,21 +816,24 @@ def discover_place(
     max_check: int = 60,
     count_recent: bool = True,
     progress=None,
+    menus: list[str] | None = None,
 ) -> dict:
     """
     업장 이름(+지역)으로 그 업장 블로그·플레이스 글에 쓰기 좋은 키워드를 찾는다.
       1) 네이버 지역 검색 → 업종(양식·카페 …), 주소(구·동네)
-      2) 업장 이름이 나온 블로그 글 → 함께 자주 나오는 메뉴·분위기 단어(브런치·파스타·오션뷰 …)
+      2) 업장 이름이 나온 블로그 글 → 판매 메뉴(파스타·스테이크 …)와 분위기 단어(오션뷰·데이트 …)
+         + 사용자가 직접 넣은 메뉴(menus)
       3) 비슷한 업장(같은 구·비슷한 업종) 후기에 공통으로 나오는 특징 단어
-      4) 주변 동네·명소('해운대 맛집' 연관 키워드에서 찾고 블로그 함께 언급으로 같은 구인지 확인)
-      5) 지역·동네·주변 명소 × 업종·특징 + 업장 이름(메뉴·주차 …) 키워드의 검색량 조회
-      6) 발행량·포화지수·추천점수
+      4) 주변 동네·명소: '해운대 맛집'·'해운대 파스타' 연관 키워드에서 찾고 블로그 함께 언급으로 같은 구인지 확인
+      5) 메뉴 × (구·동네·주변 명소) 키워드와 그 연관 키워드 → 메뉴를 찾는 사람이 실제로 많이 검색하는 키워드
+      6) 지역 × 업종·특징 + 업장 이름(메뉴·주차 …) 키워드
+      7) 발행량·포화지수·추천점수
     """
     r = parse_region(query)
     name = _norm(r["category"]) if r and r["category"] else _norm(query)
     out: dict = {"query": query, "name": name, "place": None, "local_error": None, "topics": [], "docs": 0,
-                 "words": [], "region": None, "similar": [], "similar_topics": [], "nearby": [],
-                 "nearby_rejected": [], "df": pd.DataFrame(), "info": {}}
+                 "words": [], "menus": [], "menu_source": {}, "region": None, "similar": [], "similar_topics": [],
+                 "nearby": [], "nearby_rejected": [], "df": pd.DataFrame(), "info": {}, "version": PLACE_VERSION}
     if not name:
         return out
 
@@ -830,20 +852,28 @@ def discover_place(
         out["region"] = {"sido": sido, "gu": gu, "dong": dong}
 
     try:
-        topics, ndocs = place_topics(api, name)
+        topics, ndocs = place_topics(api, name, limit=14)
     except Exception:
         topics, ndocs = [], 0
     out["topics"], out["docs"] = topics, ndocs
 
-    cat_words = place_category_words((place or {}).get("category", ""))
-    own_words = list(dict.fromkeys(cat_words + [w for w, _ in topics]))[:14]
+    # 판매 메뉴: 직접 넣은 것 먼저, 그다음 후기에 자주 나온 메뉴 이름
+    user_menus = [_norm(m) for m in (menus or []) if _norm(m)]
+    auto_menus = [w for w, _ in topics if w in MENU_VOCAB]
+    menu_words = list(dict.fromkeys(user_menus + auto_menus))[:8]
+    out["menus"] = menu_words
+    out["menu_source"] = {m: ("직접 입력" if m in user_menus else "후기") for m in menu_words}
 
-    # 2) 비슷한 업장: 같은 지역·같은 업종 가게들의 후기에 공통으로 자주 나오는 특징
+    cat_words = place_category_words((place or {}).get("category", ""))
+    own_words = list(dict.fromkeys(cat_words + [w for w, _ in topics if w not in MENU_VOCAB]))[:10]
+
+    # 3) 비슷한 업장: 같은 지역·같은 업종 가게들의 후기에 공통으로 자주 나오는 특징
     similar: list[dict] = []
     sim_topics: list[tuple[str, int]] = []
     if sido:
         try:
-            similar = find_similar_places(api, name, sido, gu, dong, cat_words, [w for w, _ in topics])
+            similar = find_similar_places(api, name, sido, gu, dong, cat_words,
+                                          menu_words[:1] + [w for w, _ in topics])
         except Exception:
             similar = []
         counter: dict[str, int] = {}
@@ -856,12 +886,14 @@ def discover_place(
             for w in s["topics"]:
                 counter[w] = counter.get(w, 0) + 1
         need = 2 if len(similar) >= 3 else 1  # 업장 2곳 이상에서 공통으로 나와야 쓴다
-        sim_topics = sorted(((w, c) for w, c in counter.items() if c >= need and w not in own_words),
+        # 남의 가게 메뉴는 내 메뉴가 아니므로 특징(분위기·상황) 단어만 가져온다
+        sim_topics = sorted(((w, c) for w, c in counter.items()
+                             if c >= need and w not in own_words and w not in MENU_VOCAB),
                             key=lambda x: x[1], reverse=True)[:6]
     out["similar"], out["similar_topics"] = similar, sim_topics
 
     words = own_words + [w for w, _ in sim_topics]
-    if not words:
+    if not words and not menu_words:
         words = ["맛집", "카페", "가볼만한곳"]
     out["words"] = words
     base_set = set(cat_words)
@@ -871,20 +903,19 @@ def discover_place(
         return f"{where}+" + ("업종" if w in base_set else "비슷한 업장 특징" if w in sim_set else "특징")
 
     rows: dict[str, dict] = {}
+    menu_short = {m: keyword_forms(sido, gu, m)[-1] for m in menu_words} if sido else {}
 
-    # 1) 주변 동네·명소: '해운대 맛집' 연관 키워드에서 동네 이름을 찾고, 블로그 함께 언급으로 내 구 것인지 확인
+    # 4) 주변 동네·명소: '해운대 맛집'·'해운대 파스타' 연관 키워드에서 동네 이름을 찾고, 블로그로 같은 구인지 확인
     nearby: list[tuple[str, str]] = []
     nearby_rejected: list[str] = []
     base = cat_words[0] if cat_words else None
-    if sido and gu and base:
-        r2 = {"sido": sido, "gu": gu, "category": base}
-        related = _lookup(ad, keyword_forms(sido, gu, base), rows)
-        # 내 업장·내 동네·내 구 이름 자체('해운대')는 '주변' 명소가 아니다
-        skip = {name, _norm(gu), _norm(_gu_word(gu))} | ({dong} if dong else set()) | set(SIDO_ALIASES.get(sido, []))
-        # '해운대오션뷰맛집'의 '(해운대)오션뷰'처럼 특징 단어는 동네가 아니므로 뺀다 ('해운대역'은 동네로 둔다)
+    if sido and gu and (base or menu_words):
         gw = _gu_word(gu)
+        # 내 업장·내 동네·내 구 이름 자체('해운대')는 '주변' 명소가 아니다
+        skip = {name, _norm(gu), _norm(gw)} | ({dong} if dong else set()) | set(SIDO_ALIASES.get(sido, []))
 
         def is_feature(h: str) -> bool:
+            """'(해운대)오션뷰'처럼 특징·메뉴 단어뿐이면 동네가 아니다 ('해운대역'은 동네로 둔다)"""
             t = _norm(h)
             t = t[len(gw):] if t.startswith(gw) and len(t) > len(gw) else t
             hit = False
@@ -893,17 +924,28 @@ def discover_place(
                     t, hit = t.replace(w, ""), True
             return hit and len(t) <= 1
 
-        hoods = [h for h in extract_neighborhoods(r2, [x["키워드"] for x in related])
-                 if _norm(h[0]) not in skip and name not in _norm(h[1]) and not is_feature(h[0])]
+        hoods: list[tuple[str, str]] = []
+        if base:
+            related = _lookup(ad, keyword_forms(sido, gu, base), rows)
+            hoods += extract_neighborhoods({"sido": sido, "gu": gu, "category": base}, [x["키워드"] for x in related])
+        if menu_words:
+            related = _lookup(ad, [menu_short[m] for m in menu_words[:5]], rows)
+            for m in menu_words[:5]:
+                hoods += extract_neighborhoods({"sido": sido, "gu": gu, "category": m}, [x["키워드"] for x in related])
+        hoods = [h for h in hoods if _norm(h[0]) not in skip and name not in _norm(h[1]) and not is_feature(h[0])]
         vol_of = lambda h: rows.get(_norm(h[1]), {}).get("월간 검색량", 0)  # noqa: E731
-        cand = [h for h in sorted(hoods, key=vol_of, reverse=True) if vol_of(h) >= min_volume][:10]
+        best: dict[str, tuple[str, str]] = {}
+        for h in sorted(hoods, key=vol_of, reverse=True):  # 같은 동네는 검색량 큰 키워드로 한 번만
+            best.setdefault(h[0], h)
+        cand = [h for h in best.values() if vol_of(h) >= min_volume][:12]
         if cand:
-            nearby, nearby_rejected = verify_neighborhoods(api, r2, cand, progress)
+            nearby, nearby_rejected = verify_neighborhoods(api, {"sido": sido, "gu": gu, "category": base or ""},
+                                                           cand, progress)
     out["nearby"] = [{"동네·명소": n, "키워드": k, "월간 검색량": rows.get(_norm(k), {}).get("월간 검색량", 0)}
                      for n, k in nearby]
     out["nearby_rejected"] = nearby_rejected
 
-    # 키워드 후보 만들기
+    # 키워드 후보 만들기 (먼저 넣은 구분이 남는다 → 메뉴를 먼저)
     hints: list[str] = []
     kind: dict[str, str] = {}
 
@@ -913,6 +955,17 @@ def discover_place(
             kind[k] = label
             hints.append(k)
 
+    # 5) 메뉴 × 지역·동네·주변 명소
+    for m in menu_words:
+        if sido:
+            for f in keyword_forms(sido, gu, m) + keyword_forms(sido, gu, f"{m}맛집")[-2:]:
+                add(f, "지역+메뉴")
+        if dong:
+            add(f"{dong}{m}", "동네+메뉴")
+        for n, _ in nearby[:8]:
+            add(f"{n}{m}", "주변 명소+메뉴")
+
+    # 6) 지역 × 업종·특징
     loc_names: list[str] = []
     if sido:
         for w in words:
@@ -938,18 +991,23 @@ def discover_place(
         add(f"{_gu_word(gu)}{name}", "업장 이름")
 
     _lookup(ad, [h for h in hints if h not in rows], rows)
-    # 연관 키워드도 넓게: 업장 이름 + 대표 지역 업종 키워드
+    # 연관 키워드도 넓게: 업장 이름 + 대표 지역 업종 키워드 + 메뉴 지역 키워드
     seeds = [name] + [h for h in hints if kind[h] == "지역+업종"][:4]
-    _lookup(ad, seeds, rows)
+    seeds += [menu_short[m] for m in menu_words[5:]] + [f"{menu_short[m]}맛집" for m in menu_words[:5]]
+    _lookup(ad, [s for s in seeds if s], rows)
 
     loc_names = sorted({_norm(x) for x in loc_names if x}, key=len, reverse=True)
+    menu_norm = [_norm(m) for m in menu_words]
     picked = []
     for k, row in rows.items():
         label = kind.get(k)
         if label is None:  # 연관 키워드로 들어온 것은 관련 있을 때만
+            has_loc = any(loc in k for loc in loc_names)
             if name in k:
                 label = "업장 이름"
-            elif any(loc in k for loc in loc_names) and (any(_norm(w) in k for w in words) or _category_like(k)):
+            elif has_loc and any(m in k for m in menu_norm):
+                label = "메뉴 연관"
+            elif has_loc and (any(_norm(w) in k for w in words) or _category_like(k)):
                 label = "연관 키워드"
             else:
                 continue
@@ -961,9 +1019,12 @@ def discover_place(
     if not picked:
         return out
     df = pd.DataFrame(picked).drop_duplicates("키워드")
-    brand = df[df["구분"] == "업장 이름"].sort_values("월간 검색량", ascending=False).head(10)
-    rest = df[df["구분"] != "업장 이름"].sort_values("월간 검색량", ascending=False).head(max_check)
-    df = pd.concat([brand, rest]).reset_index(drop=True)
+    by_vol = lambda d: d.sort_values("월간 검색량", ascending=False)  # noqa: E731
+    brand = by_vol(df[df["구분"] == "업장 이름"]).head(10)
+    menu = by_vol(df[df["구분"].isin(_MENU_LABELS)]).head(30)  # 메뉴 키워드는 따로 자리를 챙긴다
+    rest = by_vol(df[~df["구분"].isin(_MENU_LABELS | {"업장 이름"})]).head(max_check)
+    df = pd.concat([brand, menu, rest]).reset_index(drop=True)
+    df["메뉴"] = df["키워드"].map(lambda k: next((m for m in menu_norm if m in _norm(k)), ""))
     df["시드"] = False
     df = enrich_with_documents(api, df, count_recent, True, progress=progress)
     out["info"]["failed"] = df.loc[df["오류"].notna(), "키워드"].tolist()

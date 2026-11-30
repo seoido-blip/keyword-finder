@@ -21,7 +21,8 @@ import storage as _st
 for _m in (_na, _cf, _rg, _an, _st):
     importlib.reload(_m)
 
-from analyzer import discover, discover_place, discover_region, keyword_detail, looks_like_place, sat_level
+from analyzer import (discover, discover_place, discover_region, is_place_name, keyword_detail, looks_like_place,
+                      sat_level)
 from region import parse_region, region_label
 from config import load_env, save_env
 from naver_api import OpenApiClient, SearchAdClient
@@ -373,7 +374,10 @@ if submitted:
     st.session_state["run_disc"] = auto_disc
     st.session_state["reg_out"] = None
     st.session_state["reg_opts"] = None
-    is_place = looks_like_place(query.strip())
+    # '부산 해운대 스미스씨네농장' 또는 지역 없이 '스미스씨네농장'만 넣어도 업장으로 알아본다
+    is_place = looks_like_place(query.strip()) or (parse_region(query.strip()) is None
+                                                  and is_place_name(api, query.strip()))
+    st.session_state["is_place"] = is_place
     st.session_state["run_reg"] = auto_reg and not is_place  # 업장 이름이면 지역 키워드 대신 업장 키워드
     st.session_state["place_out"] = None
     st.session_state["place_opts"] = None
@@ -544,8 +548,8 @@ with tab4:
     reg = parse_region(detail["keyword"])
     if reg and not reg["category"]:
         st.info("지역 뒤에 업종을 붙여 검색해 주세요. 예) ‘대구 동구 맛집’, ‘수성구 카페’, ‘팔공산 맛집’")
-    elif looks_like_place(detail["keyword"]):
-        st.info(f"‘{reg['category']}’은(는) 업종이 아니라 **업장 이름**으로 보여요. "
+    elif looks_like_place(detail["keyword"]) or st.session_state.get("is_place"):
+        st.info(f"‘{reg['category'] if reg else detail['keyword']}’은(는) 업종이 아니라 **업장 이름**으로 보여요. "
                 "옆의 **🏪 업장 키워드** 탭에서 이 업장에 맞는 키워드를 확인하세요.")
     else:
         if reg:
@@ -662,7 +666,7 @@ with tab5:
             st.session_state["place_out"], st.session_state["place_opts"] = pout, popts
             st.rerun()
         else:
-            st.caption("검색창에 **지역 + 업장 이름**(예: ‘부산 해운대 스미스씨네농장’)을 넣으면, 그 업장의 업종·위치와 "
+            st.caption("검색창에 **업장 이름**(예: ‘스미스씨네농장’ 또는 ‘부산 해운대 스미스씨네농장’)을 넣으면, 그 업장의 업종·위치와 "
                        "블로그 후기에 자주 나오는 메뉴·분위기를 찾아 블로그·플레이스 글에 쓰기 좋은 키워드를 추천합니다.")
 
     pout = st.session_state.get("place_out")
@@ -703,14 +707,26 @@ with tab5:
                 st.markdown(f'<div class="kf-chips">{chips}</div>', unsafe_allow_html=True)
 
         nearby = pout.get("nearby") or []
+        by_distance = any(x.get("거리(m)") is not None for x in nearby)
         if nearby:
-            st.markdown("#### 🗺️ 주변 동네·명소")
-            st.caption("‘지역 + 업종’ 연관 키워드에서 찾은 뒤, 블로그에 같은 구와 함께 언급되는지 확인한 곳이에요 (월간 검색량).")
-            chips = "".join(f'<span class="kf-chip">{escape(x["동네·명소"])}<b>{fmt(x["월간 검색량"])}</b></span>'
-                            for x in nearby)
-            st.markdown(f'<div class="kf-chips">{chips}</div>', unsafe_allow_html=True)
+            st.markdown("#### 🗺️ 업장 근처 명소·장소")
+            if by_distance:
+                st.caption(f"후기에 함께 언급된 장소와 ‘지역 + 업종·메뉴’ 연관 키워드에 나온 장소 중, 네이버 지도에서 "
+                           f"**업장으로부터 {_an.NEARBY_RADIUS_M // 1000}km 안**에 있는 곳이에요 (가까운 순). "
+                           "근처에 있는 사람들이 많이 찾는 ‘명소 + 맛집·메뉴’ 키워드를 함께 조회했어요.")
+            else:
+                st.caption("업장 위치(좌표)를 알 수 없어, 블로그에 같은 구와 함께 언급되는지로 확인한 곳이에요.")
+            ndf = pd.DataFrame(nearby)
+            ndf["거리"] = ndf["거리(m)"].map(lambda d: "-" if d is None or pd.isna(d) else
+                                          (f"{int(d)}m" if d < 1000 else f"{d / 1000:.1f}km"))
+            st.dataframe(ndf[["동네·명소", "거리", "대표 키워드", "월간 검색량", "근거"]].rename(
+                columns={"동네·명소": "명소·장소", "월간 검색량": "대표 키워드 검색량"}),
+                use_container_width=True, hide_index=True,
+                column_config={"대표 키워드 검색량": st.column_config.NumberColumn(format="%d")})
         if pout.get("nearby_rejected"):
-            st.caption(f"🚫 다른 구로 판단해 뺀 곳: {', '.join(pout['nearby_rejected'][:15])}")
+            why = f"업장에서 {_an.NEARBY_RADIUS_M // 1000}km 넘게 떨어졌거나 위치를 못 찾아" if by_distance or not nearby \
+                else "다른 구로 판단해"
+            st.caption(f"🚫 {why} 뺀 곳: {', '.join(pout['nearby_rejected'][:15])}")
 
         pdf = pout["df"]
         if pdf.empty:
@@ -769,14 +785,16 @@ with tab5:
                     "1. **네이버 지역 검색**으로 업장의 업종(예: 양식)과 주소(구·동네)를 확인합니다.\n"
                     "2. 업장 이름이 들어간 **블로그 글 최대 100개**에서 함께 자주 나오는 메뉴·분위기 단어(브런치, 오션뷰 …)를 셉니다.\n"
                     "3. **같은 구의 비슷한 업장**을 찾아, 그 가게들 후기에 공통으로 나오는 특징 단어를 더합니다.\n"
-                    "4. ‘지역 + 업종’ 연관 키워드에서 **주변 동네·명소**를 찾고, 블로그에 같은 구와 함께 언급되는 곳만 남깁니다.\n"
+                    "4. **업장 근처 명소**: 후기에 함께 언급된 장소(‘센텀시티 근처’, ‘동백역’)와 ‘지역 + 업종·메뉴’ 연관 키워드에 "
+                    "나온 장소의 위치를 네이버 지도에서 찾아, **업장에서 3km 안**에 있는 곳만 남깁니다. 그 명소로 ‘센텀시티맛집’, "
+                    "‘벡스코근처맛집’, ‘동백역파스타’처럼 근처 사람들이 검색하는 키워드를 만듭니다.\n"
                     "5. **지역·동네·주변 명소 × 업종·특징**과 **업장 이름 키워드**(업장명 메뉴·주차 …)의 "
                     "검색량을 조회하고, 관련 있는 연관 키워드도 함께 모읍니다.\n"
                     "6. 최근 30일 발행량으로 포화지수를 계산해 **추천점수** 순으로 보여줍니다.\n"
                     "- **메뉴**: 직접 넣은 메뉴와 후기에 자주 나온 메뉴로 ‘해운대파스타’, ‘달맞이길스테이크’처럼 "
                     "메뉴 × 구·동네·주변 명소 키워드를 만들고, 그 연관 키워드 중 내 지역이 들어간 것도 모읍니다.\n"
                     "- 구분: 지역+메뉴 · 동네+메뉴 · 주변 명소+메뉴 · 메뉴 연관 · 지역+업종 · 지역+특징 · "
-                    "지역+비슷한 업장 특징 · 동네+업종/특징 · 주변 동네·명소 · 연관 키워드 · 업장 이름"
+                    "지역+비슷한 업장 특징 · 동네+업종/특징 · 주변 명소 · 연관 키워드 · 업장 이름"
                 )
 
 # ---------------------------------------------------------------- 탭3: 트렌드

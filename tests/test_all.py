@@ -189,7 +189,7 @@ def test_region_verification():
 
 
 def test_place_keywords():
-    """'부산 해운대 스미스씨네농장' → 업종(양식)·블로그 특징(브런치·파스타)으로 지역 키워드를 만든다."""
+    """'부산 해운대 스미스씨네농장' → 업종·메뉴·후기 특징 + 업장 좌표 근처 명소로 키워드를 만든다."""
     assert analyzer.looks_like_place("부산 해운대 스미스씨네농장")
     assert not analyzer.looks_like_place("부산 해운대 맛집") and not analyzer.looks_like_place("대구 동구 브런치카페")
     assert analyzer.place_category_words("음식점>양식") == ["맛집", "양식"]
@@ -198,12 +198,31 @@ def test_place_keywords():
            "해운대양식": (100, 900), "해운대브런치": (800, 7000), "해운대파스타": (300, 2500),
            "중동맛집": (50, 400), "스미스씨네농장": (40, 300), "스미스씨네농장메뉴": (2, 3),
            "해운대오션뷰맛집": (150, 1200), "서면맛집": (9000, 50000), "해운대": (30000, 200000),
-           "달맞이길맛집": (400, 3000), "달맞이길브런치": (100, 800), "해운대와인": (100, 600),
-           "해운대오션뷰": (100, 600), "해운대스테이크": (200, 1500), "해운대스테이크맛집": (100, 800),
-           "달맞이길스테이크": (50, 300), "해리단길파스타": (150, 1000), "해운대파스타맛집": (200, 1500)}
+           "달맞이길맛집": (400, 3000), "해운대와인": (100, 600), "해운대오션뷰": (100, 600),
+           "해운대스테이크": (200, 1500), "해운대스테이크맛집": (100, 800), "해리단길파스타": (150, 1000),
+           "해운대파스타맛집": (200, 1500), "센텀시티맛집": (3000, 20000), "센텀시티근처맛집": (100, 900),
+           "센텀시티스테이크": (60, 400), "동백역맛집": (200, 1500), "해리단길맛집": (500, 4000)}
     rel = {"해운대맛집": ["해운대맛집", "해운대오션뷰맛집", "서면맛집", "해운대", "달맞이길맛집"],
            "해운대파스타": ["해운대파스타", "해리단길파스타", "해운대파스타맛집"]}
-    home = {"서면": "부산진구", "달맞이길": "해운대구", "해리단길": "해운대구"}  # 동네·명소가 실제로 있는 구
+    # 좌표(위도, 경도): 업장에서 3km 안 = 센텀시티·동백역·해리단길 / 밖 = 달맞이길(3.0km 넘음)·서면
+    spots = {"스미스씨네농장": (35.170, 129.150), "센텀시티": (35.169, 129.131), "동백역": (35.161, 129.148),
+             "해리단길": (35.164, 129.162), "달맞이길": (35.158, 129.180), "서면": (35.157, 129.059)}
+
+    def item(title, extra=None):
+        lat, lon = spots[title]
+        return {"title": title, "mapx": str(int(lon * 1e7)), "mapy": str(int(lat * 1e7)), **(extra or {})}
+    ours = item("스미스씨네농장", {"category": "음식점>양식", "address": "부산광역시 해운대구 중1동 1234",
+                                "roadAddress": "부산 해운대구 해운대로 1"})
+    ours["title"] = "<b>스미스씨네농장</b>"
+    rivals = [ours,
+              {"title": "해운대파스타하우스", "category": "음식점>양식", "address": "부산광역시 해운대구 우동 1"},
+              {"title": "서면비스트로", "category": "음식점>양식", "address": "부산광역시 부산진구 부전동 1"}]
+    posts = {"스미스씨네농장": ["스미스씨네농장 브런치 파스타 후기 센텀시티 근처", "해운대 스미스씨네농장 브런치 맛집 동백역",
+                          "스미스씨네농장 파스타 데이트 센텀시티 데이트", "다른 가게 이야기",
+                          "스미스씨네농장 브런치 동백역 근처"],
+             "해운대파스타하우스": ["해운대파스타하우스 와인 오션뷰", "해운대파스타하우스 와인 파스타",
+                              "해운대파스타하우스 오션뷰 데이트"]}
+    home = {"서면": "부산진구", "달맞이길": "해운대구", "해리단길": "해운대구", "센텀시티": "해운대구", "동백역": "해운대구"}
 
     def blog_total(q):
         parts = q.split()
@@ -211,33 +230,29 @@ def test_place_keywords():
             return 3000
         return {1: 10000, 2: 5000}.get(len(parts), 3000 if len(parts) == 3 and parts[1] == home[parts[-1]] else 50)
     fake = FakeNaver(vol, rel, blog_total=blog_total, recent={k: 1 for k in vol})
-    ours = {"title": "<b>스미스씨네농장</b>", "category": "음식점>양식",
-            "address": "부산광역시 해운대구 중1동 1234", "roadAddress": "부산 해운대구 달맞이길 1"}
-    rivals = [ours,
-              {"title": "해운대파스타하우스", "category": "음식점>양식", "address": "부산광역시 해운대구 우동 1"},
-              {"title": "서면비스트로", "category": "음식점>양식", "address": "부산광역시 부산진구 부전동 1"}]
-    posts = {"스미스씨네농장": ["스미스씨네농장 브런치 파스타 후기", "해운대 스미스씨네농장 브런치 맛집",
-                          "스미스씨네농장 파스타 데이트", "다른 가게 이야기", "스미스씨네농장 브런치"],
-             "해운대파스타하우스": ["해운대파스타하우스 와인 오션뷰", "해운대파스타하우스 와인 파스타",
-                              "해운대파스타하우스 오션뷰 데이트"]}
 
     class S(FakeNaver):
         def get(self, url, params=None, headers=None, timeout=None):
             if "local" in url:
                 assert params["sort"] == "random"
                 q = params["query"]
-                return R({"items": rivals if ("양식" in q or "브런치" in q) else [ours]})
+                if "양식" in q or "브런치" in q:
+                    return R({"items": rivals})
+                for spot in spots:
+                    if spot != "스미스씨네농장" and spot in q:
+                        return R({"items": [item(spot)]})
+                return R({"items": [ours] if "스미스" in q else []})
             if "blog" in url and params.get("display") == 100 and params.get("sort") == "sim":
                 ps = posts.get(params["query"], [])
                 return R({"total": len(ps), "items": [{"title": t, "description": ""} for t in ps]})
             return fake.get(url, params, headers, timeout)
 
     s = S(vol, rel, blog_total=blog_total)
-    out = analyzer.discover_place(SearchAdClient("k", "s", "1", session=s), OpenApiClient("i", "c", session=s),
-                                  "부산 해운대 스미스씨네농장", min_volume=50, menus=["스테이크"])
+    ad, api = SearchAdClient("k", "s", "1", session=s), OpenApiClient("i", "c", session=s)
+    out = analyzer.discover_place(ad, api, "부산 해운대 스미스씨네농장", min_volume=50, menus=["스테이크"])
     assert out["name"] == "스미스씨네농장"
     assert out["place"]["category"] == "음식점>양식" and out["region"]["gu"] == "해운대구"
-    assert out["region"]["dong"] == "중동"
+    assert out["region"]["dong"] == "중동" and out["place"]["coords"] == (35.17, 129.15)
     topics = dict(out["topics"])
     assert "브런치" in topics and "파스타" in topics and out["docs"] == 4  # 이름 없는 글은 세지 않는다
     df = out["df"].set_index("키워드")
@@ -254,32 +269,43 @@ def test_place_keywords():
     for k in ["해운대스테이크", "해운대스테이크맛집", "해운대파스타맛집", "해운대브런치"]:
         assert df.loc[k, "구분"] == "지역+메뉴", k
     assert df.loc["해운대스테이크", "메뉴"] == "스테이크"
-    assert df.loc["달맞이길스테이크", "구분"] == "주변 명소+메뉴"
-    assert df.loc["해리단길파스타", "구분"] == "주변 명소+메뉴"  # '해운대 파스타' 연관에서 찾은 명소
 
-    # 비슷한 업장: 같은 구(해운대구) 업장만, 후기 공통 특징 중 메뉴가 아닌 것(오션뷰)만 더한다 (와인은 남의 메뉴)
-    assert [x["title"] for x in out["similar"]] == ["해운대파스타하우스"]  # 다른 구(서면비스트로)는 뺀다
+    # 비슷한 업장: 같은 구 업장만, 후기 공통 특징 중 메뉴가 아닌 것(오션뷰)만 더한다 (와인은 남의 메뉴)
+    assert [x["title"] for x in out["similar"]] == ["해운대파스타하우스"]
     sim = {w for w, _ in out["similar_topics"]}
     assert "오션뷰" in sim and "와인" not in sim
     assert df.loc["해운대오션뷰", "구분"] == "지역+비슷한 업장 특징"
 
-    # 주변 동네·명소: 블로그 함께 언급으로 같은 구인 곳만 (달맞이길 O, 서면 X, '오션뷰'는 동네가 아님)
-    names = {x["동네·명소"] for x in out["nearby"]}
-    assert names == {"달맞이길", "해리단길"}, names
-    assert "서면" in out["nearby_rejected"]
-    assert df.loc["달맞이길맛집", "구분"] == "주변 동네·명소" and df.loc["달맞이길브런치", "구분"] == "주변 명소+메뉴"
+    # 주변 명소: 후기 언급(센텀시티·동백역)·연관 키워드(해리단길·달맞이길·서면) 중 업장에서 3km 안만
+    near = {x["동네·명소"]: x for x in out["nearby"]}
+    assert set(near) == {"센텀시티", "동백역", "해리단길"}, near
+    assert near["센텀시티"]["근거"] == "후기에 함께 언급" and near["해리단길"]["근거"] == "연관 키워드"
+    assert 1500 < near["센텀시티"]["거리(m)"] < 2000
+    assert near["센텀시티"]["대표 키워드"] == "센텀시티맛집" and near["센텀시티"]["월간 검색량"] == 23000
+    assert [x["동네·명소"] for x in out["nearby"]][0] == "동백역"  # 가까운 순
+    assert any(r.startswith("서면(") for r in out["nearby_rejected"]) and any(
+        r.startswith("달맞이길(") for r in out["nearby_rejected"])
+    assert df.loc["센텀시티맛집", "구분"] == "주변 명소" and df.loc["센텀시티근처맛집", "구분"] == "주변 명소"
+    assert df.loc["센텀시티스테이크", "구분"] == "주변 명소+메뉴" and df.loc["해리단길파스타", "구분"] == "주변 명소+메뉴"
+    assert "달맞이길맛집" not in df.index or df.loc["달맞이길맛집", "구분"] != "주변 명소"
 
-    # 지역 검색 API 를 못 써도(401 등) 블로그 특징만으로 계속 동작해야 한다
+    # 지역 없이 업장 이름만 넣어도 업장으로 알아본다
+    assert analyzer.is_place_name(api, "스미스씨네농장") and not analyzer.is_place_name(api, "브런치카페")
+    out_name = analyzer.discover_place(ad, api, "스미스씨네농장", min_volume=50)
+    assert out_name["region"]["gu"] == "해운대구" and "센텀시티" in {x["동네·명소"] for x in out_name["nearby"]}
+
+    # 지역 검색 API 를 못 써도(401 등) 블로그만으로 계속 동작해야 한다 (주변 명소는 블로그 함께 언급으로 확인)
     class NoLocal(S):
         def get(self, url, params=None, headers=None, timeout=None):
             if "local" in url:
                 return R({}, 401)
             return super().get(url, params, headers, timeout)
-    s2 = NoLocal(vol, rel, blog_total=lambda q: 3000)
+    s2 = NoLocal(vol, rel, blog_total=blog_total)
     out2 = analyzer.discover_place(SearchAdClient("k", "s", "1", session=s2), OpenApiClient("i", "c", session=s2),
                                    "부산 해운대 스미스씨네농장", min_volume=50)
     assert out2["place"] is None and out2["local_error"]
     assert "해운대브런치" in set(out2["df"]["키워드"])
+    assert "서면" not in {x["동네·명소"] for x in out2["nearby"]}
 
 
 def test_scoring():

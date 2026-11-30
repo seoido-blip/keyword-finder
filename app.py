@@ -640,7 +640,7 @@ with tab5:
     if not pfresh:
         run_now = st.session_state.pop("run_place", False)
         if st.button("🏪 업장 키워드 찾기", type="primary") or run_now:
-            bar = st.progress(0.0, text="업장 정보·블로그 글 확인 중… (30초~2분)")
+            bar = st.progress(0.0, text="업장 정보·블로그 글 확인 중… (1~3분)")
             try:
                 pout = cached("place", popts, lambda: remembered(discover_place(
                     SearchAdClient(ad_key, ad_secret, ad_cid), OpenApiClient(cid, csec, provider),
@@ -684,6 +684,29 @@ with tab5:
             chips = "".join(f'<span class="kf-chip">{escape(w)}<b>{c}</b></span>' for w, c in pout["topics"])
             st.markdown(f'<div class="kf-chips">{chips}</div>', unsafe_allow_html=True)
 
+        similar = pout.get("similar") or []
+        if similar:
+            st.markdown("#### 🏬 같은 지역 비슷한 업장")
+            st.caption("네이버 지역 검색으로 찾은 같은 구·비슷한 업종 가게예요. 이 가게들 후기에 공통으로 나오는 특징도 키워드에 넣었어요.")
+            st.dataframe(pd.DataFrame([{"업장": s["title"], "업종": s["category"], "주소": s["address"],
+                                        "후기에 자주 나오는 단어": ", ".join(s.get("topics", [])[:6])} for s in similar]),
+                         use_container_width=True, hide_index=True)
+            if pout.get("similar_topics"):
+                chips = "".join(f'<span class="kf-chip">{escape(w)}<b>{c}곳</b></span>'
+                                for w, c in pout["similar_topics"])
+                st.caption("비슷한 업장 후기에 공통으로 나오는 특징 (내 업장 후기에는 적었던 단어 · 나온 업장 수)")
+                st.markdown(f'<div class="kf-chips">{chips}</div>', unsafe_allow_html=True)
+
+        nearby = pout.get("nearby") or []
+        if nearby:
+            st.markdown("#### 🗺️ 주변 동네·명소")
+            st.caption("‘지역 + 업종’ 연관 키워드에서 찾은 뒤, 블로그에 같은 구와 함께 언급되는지 확인한 곳이에요 (월간 검색량).")
+            chips = "".join(f'<span class="kf-chip">{escape(x["동네·명소"])}<b>{fmt(x["월간 검색량"])}</b></span>'
+                            for x in nearby)
+            st.markdown(f'<div class="kf-chips">{chips}</div>', unsafe_allow_html=True)
+        if pout.get("nearby_rejected"):
+            st.caption(f"🚫 다른 구로 판단해 뺀 곳: {', '.join(pout['nearby_rejected'][:15])}")
+
         pdf = pout["df"]
         if pdf.empty:
             st.info("검색량이 있는 관련 키워드를 찾지 못했습니다. 왼쪽 ‘최소 월간 검색량’을 낮춰 보세요.")
@@ -720,10 +743,13 @@ with tab5:
                 st.markdown(
                     "1. **네이버 지역 검색**으로 업장의 업종(예: 양식)과 주소(구·동네)를 확인합니다.\n"
                     "2. 업장 이름이 들어간 **블로그 글 최대 100개**에서 함께 자주 나오는 메뉴·분위기 단어(브런치, 오션뷰 …)를 셉니다.\n"
-                    "3. **지역 × 업종·특징**(해운대브런치, 해운대양식 …)과 **업장 이름 키워드**(업장명 메뉴·주차 …)의 "
+                    "3. **같은 구의 비슷한 업장**을 찾아, 그 가게들 후기에 공통으로 나오는 특징 단어를 더합니다.\n"
+                    "4. ‘지역 + 업종’ 연관 키워드에서 **주변 동네·명소**를 찾고, 블로그에 같은 구와 함께 언급되는 곳만 남깁니다.\n"
+                    "5. **지역·동네·주변 명소 × 업종·특징**과 **업장 이름 키워드**(업장명 메뉴·주차 …)의 "
                     "검색량을 조회하고, 관련 있는 연관 키워드도 함께 모읍니다.\n"
-                    "4. 최근 30일 발행량으로 포화지수를 계산해 **추천점수** 순으로 보여줍니다.\n"
-                    "- 구분: 지역+업종 · 지역+특징 · 동네+업종/특징 · 연관 키워드 · 업장 이름"
+                    "6. 최근 30일 발행량으로 포화지수를 계산해 **추천점수** 순으로 보여줍니다.\n"
+                    "- 구분: 지역+업종 · 지역+특징 · 지역+비슷한 업장 특징 · 동네+업종/특징 · 주변 동네·명소 · "
+                    "연관 키워드 · 업장 이름"
                 )
 
 # ---------------------------------------------------------------- 탭3: 트렌드

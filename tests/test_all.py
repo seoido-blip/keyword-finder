@@ -197,23 +197,39 @@ def test_place_keywords():
     vol = {"해운대맛집": (5000, 40000), "부산해운대구맛집": (300, 2000), "해운대구맛집": (200, 1500),
            "해운대양식": (100, 900), "해운대브런치": (800, 7000), "해운대파스타": (300, 2500),
            "중동맛집": (50, 400), "스미스씨네농장": (40, 300), "스미스씨네농장메뉴": (2, 3),
-           "해운대오션뷰맛집": (150, 1200), "서면맛집": (9000, 50000), "해운대": (30000, 200000)}
-    rel = {"해운대맛집": ["해운대맛집", "해운대오션뷰맛집", "서면맛집", "해운대"]}
-    fake = FakeNaver(vol, rel, blog_total=lambda q: 3000, recent={k: 1 for k in vol})
+           "해운대오션뷰맛집": (150, 1200), "서면맛집": (9000, 50000), "해운대": (30000, 200000),
+           "달맞이길맛집": (400, 3000), "달맞이길브런치": (100, 800), "해운대와인": (100, 600)}
+    rel = {"해운대맛집": ["해운대맛집", "해운대오션뷰맛집", "서면맛집", "해운대", "달맞이길맛집"]}
+    home = {"서면": "부산진구", "달맞이길": "해운대구"}  # 동네·명소가 실제로 있는 구
+
+    def blog_total(q):
+        parts = q.split()
+        if parts[-1] not in home:
+            return 3000
+        return {1: 10000, 2: 5000}.get(len(parts), 3000 if len(parts) == 3 and parts[1] == home[parts[-1]] else 50)
+    fake = FakeNaver(vol, rel, blog_total=blog_total, recent={k: 1 for k in vol})
+    ours = {"title": "<b>스미스씨네농장</b>", "category": "음식점>양식",
+            "address": "부산광역시 해운대구 중1동 1234", "roadAddress": "부산 해운대구 달맞이길 1"}
+    rivals = [ours,
+              {"title": "해운대파스타하우스", "category": "음식점>양식", "address": "부산광역시 해운대구 우동 1"},
+              {"title": "서면비스트로", "category": "음식점>양식", "address": "부산광역시 부산진구 부전동 1"}]
+    posts = {"스미스씨네농장": ["스미스씨네농장 브런치 파스타 후기", "해운대 스미스씨네농장 브런치 맛집",
+                          "스미스씨네농장 파스타 데이트", "다른 가게 이야기", "스미스씨네농장 브런치"],
+             "해운대파스타하우스": ["해운대파스타하우스 와인 오션뷰", "해운대파스타하우스 와인 파스타",
+                              "해운대파스타하우스 오션뷰 데이트"]}
 
     class S(FakeNaver):
         def get(self, url, params=None, headers=None, timeout=None):
             if "local" in url:
                 assert params["sort"] == "random"
-                return R({"items": [{"title": "<b>스미스씨네농장</b>", "category": "음식점>양식",
-                                     "address": "부산광역시 해운대구 중1동 1234", "roadAddress": "부산 해운대구 달맞이길 1"}]})
+                q = params["query"]
+                return R({"items": rivals if ("양식" in q or "브런치" in q) else [ours]})
             if "blog" in url and params.get("display") == 100 and params.get("sort") == "sim":
-                posts = ["스미스씨네농장 브런치 파스타 후기", "해운대 스미스씨네농장 브런치 맛집", "스미스씨네농장 파스타 데이트",
-                         "다른 가게 이야기", "스미스씨네농장 브런치"]
-                return R({"total": 5, "items": [{"title": t, "description": ""} for t in posts]})
+                ps = posts.get(params["query"], [])
+                return R({"total": len(ps), "items": [{"title": t, "description": ""} for t in ps]})
             return fake.get(url, params, headers, timeout)
 
-    s = S(vol, rel, blog_total=lambda q: 3000)
+    s = S(vol, rel, blog_total=blog_total)
     out = analyzer.discover_place(SearchAdClient("k", "s", "1", session=s), OpenApiClient("i", "c", session=s),
                                   "부산 해운대 스미스씨네농장", min_volume=50)
     assert out["name"] == "스미스씨네농장"
@@ -228,6 +244,17 @@ def test_place_keywords():
     assert "스미스씨네농장메뉴" not in df.index  # 업장 이름 키워드도 검색량 10 미만은 뺀다
     assert df.loc["해운대브런치", "구분"] == "지역+특징" and df.loc["해운대맛집", "구분"] == "지역+업종"
     assert df.loc["해운대오션뷰맛집", "구분"] == "연관 키워드"
+
+    # 비슷한 업장: 같은 구(해운대구) 업장만, 그 후기의 공통 특징(와인·오션뷰)으로 키워드를 넓힌다
+    assert [x["title"] for x in out["similar"]] == ["해운대파스타하우스"]  # 다른 구(서면비스트로)는 뺀다
+    assert {"와인", "오션뷰"} <= {w for w, _ in out["similar_topics"]}
+    assert df.loc["해운대와인", "구분"] == "지역+비슷한 업장 특징"
+
+    # 주변 동네·명소: 블로그 함께 언급으로 같은 구인 곳만 (달맞이길 O, 서면 X, '오션뷰'는 동네가 아님)
+    names = {x["동네·명소"] for x in out["nearby"]}
+    assert names == {"달맞이길"}, names
+    assert "서면" in out["nearby_rejected"]
+    assert df.loc["달맞이길맛집", "구분"] == "주변 동네·명소" and "달맞이길브런치" in df.index
 
     # 지역 검색 API 를 못 써도(401 등) 블로그 특징만으로 계속 동작해야 한다
     class NoLocal(S):

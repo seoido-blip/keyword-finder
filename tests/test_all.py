@@ -19,6 +19,7 @@ from region import extract_neighborhoods, keyword_forms, parse_region  # noqa: E
 
 # 테스트에서는 기다리지 않는다
 naver_api.time.sleep = lambda *_: None
+naver_api.USE_CACHE = False  # 테스트마다 가짜 응답이 달라서 저장 결과를 쓰지 않는다
 analyzer.time.sleep = lambda *_: None
 
 
@@ -341,6 +342,55 @@ def test_similar_keywords():
     assert "작은검색" not in got.index  # 검색량 기준 미만
     assert list(got["월간 검색량"]) == sorted(got["월간 검색량"], reverse=True)  # 검색량 많은 순
     assert "블로그 겹침 40%" in got.loc["단체티제작", "비슷한 근거"]
+
+
+def test_recent_count_same_as_before():
+    """최근 30일 글 수: 쪽을 동시에 받아도 예전처럼 한 쪽씩 센 값과 같아야 한다 (1,000개 넘으면 추정)."""
+    from datetime import datetime, timedelta
+
+    def reference(api, q, days=30, max_pages=10):
+        cutoff = date.today() - timedelta(days=days)
+        count, oldest = 0, None
+        for page in range(max_pages):
+            items = api._search("blog", q, display=100, start=page * 100 + 1, sort="date").get("items", [])
+            if not items:
+                return count, False
+            for it in items:
+                d = datetime.strptime(it["postdate"], "%Y%m%d").date()
+                if d < cutoff:
+                    return count, False
+                count, oldest = count + 1, d
+            if len(items) < 100:
+                return count, False
+        el = (datetime.now() - datetime.combine(oldest, datetime.min.time())).total_seconds() / 86400
+        return int(count * days / max(el, 0.25)), True
+
+    rates = {"a": 0, "b": 1, "c": 3, "d": 10, "e": 33, "f": 60}
+    s = FakeNaver({}, {}, blog_total=lambda q: 999999, recent=rates)
+    api = OpenApiClient("i", "c", session=s)
+    for q, per_day in rates.items():
+        assert api.blog_recent_count(q) == reference(api, q), (q, per_day, api.blog_recent_count(q), reference(api, q))
+    assert api.blog_recent_count("f")[1] is True and api.blog_recent_count("c")[1] is False
+
+
+def test_cache_reuses_results():
+    """같은 조회는 한 번만 부른다 (탭마다 다시 조회하지 않게)."""
+    calls = {"n": 0}
+
+    class S:
+        def get(self, url, params=None, headers=None, timeout=None):
+            calls["n"] += 1
+            return R({"total": 123, "items": [{"title": "t", "bloggername": "빼도 되는 칸"}]})
+    naver_api.USE_CACHE = True
+    naver_api.clear_cache()
+    try:
+        api = OpenApiClient("i", "c", session=S())
+        assert api.blog_total("캐시시험") == 123 and api.blog_total("캐시시험") == 123
+        assert calls["n"] == 1
+        assert api.blog_items("캐시시험", 100) == [{"title": "t"}]  # 필요한 칸만 남긴다
+    finally:
+        naver_api.clear_cache()
+        naver_api.USE_CACHE = False
 
 
 def test_scoring():

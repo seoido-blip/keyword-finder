@@ -68,7 +68,7 @@ def enrich_with_documents(
     df: pd.DataFrame,
     count_recent: bool = True,
     include_cafe: bool = True,
-    workers: int = 5,
+    workers: int = 8,
     progress: Callable[[int, int], None] | None = None,
 ) -> pd.DataFrame:
     """
@@ -448,24 +448,27 @@ def discover(
 
 
 def _lookup(ad: SearchAdClient, hints: list[str], rows: dict[str, dict]) -> list[dict]:
-    """힌트를 5개씩 조회해 rows(정규화 키워드 → 행)에 모으고, 이번에 받은 행을 돌려준다."""
-    got = []
-    for i in range(0, len(hints), 5):
+    """힌트를 5개씩 묶어(묶음 3개씩 동시에) 조회해 rows(정규화 키워드 → 행)에 모으고, 이번에 받은 행을 돌려준다."""
+    def one(batch_hints: list[str]) -> list[dict]:
         try:
-            batch = ad.keyword_tool(hints[i:i + 5])
+            return ad.keyword_tool(batch_hints)
         except RuntimeError:
             # 묶음 중 하나가 문제면 하나씩 다시 (검색 이력이 없는 형태 등은 건너뛴다)
-            batch = []
-            for h in hints[i:i + 5]:
+            out = []
+            for h in batch_hints:
                 try:
-                    batch += ad.keyword_tool([h])
+                    out += ad.keyword_tool([h])
                 except RuntimeError:
                     pass
-                time.sleep(0.15)
-        for r in batch:
-            rows.setdefault(_norm(r["키워드"]), r)
-        got.extend(batch)
-        time.sleep(0.2)
+            return out
+
+    batches = [hints[i:i + 5] for i in range(0, len(hints), 5)]
+    got: list[dict] = []
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        for batch in ex.map(one, batches):  # 결과는 힌트 순서대로 합친다
+            for r in batch:
+                rows.setdefault(_norm(r["키워드"]), r)
+            got.extend(batch)
     return got
 
 

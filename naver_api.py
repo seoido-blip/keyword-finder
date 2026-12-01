@@ -16,12 +16,51 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 
 import requests
 
 TIMEOUT = 15
+
+# ---------------------------------------------------------------------------
+# 조회 결과 저장 (6시간) — 같은 키워드의 검색량·발행량을 탭마다 다시 조회하지 않도록.
+# app.py 가 이 모듈을 매번 다시 읽어도(importlib.reload) 저장한 값이 사라지지 않게 globals() 에서 이어받는다.
+# 테스트에서는 USE_CACHE = False 로 끈다.
+# ---------------------------------------------------------------------------
+USE_CACHE = True
+CACHE_TTL = 6 * 3600
+_CACHE: dict = globals().get("_CACHE") or {}        # 검색 API (작은 값, 최대 4,000개)
+_KW_CACHE: dict = globals().get("_KW_CACHE") or {}  # 검색광고 연관 키워드 (큰 값, 최대 400개)
+_LOCK = globals().get("_LOCK") or threading.Lock()
+# 검색 API 동시 요청 수 제한 (너무 많이 몰리면 429 오류)
+_HTTP_SLOTS = globals().get("_HTTP_SLOTS") or threading.BoundedSemaphore(10)
+
+
+def _remember(store: dict, key, fn, limit: int):
+    if not USE_CACHE:
+        return fn()
+    hit = store.get(key)
+    now = time.time()
+    if hit and now - hit[0] < CACHE_TTL:
+        return hit[1]
+    val = fn()  # 오류가 나면 저장하지 않는다
+    with _LOCK:
+        store[key] = (now, val)
+        if len(store) > limit:
+            for old in sorted(store, key=lambda k: store[k][0])[: len(store) // 5]:
+                store.pop(old, None)
+    return val
+
+
+def clear_cache() -> None:
+    _CACHE.clear()
+    _KW_CACHE.clear()
+
+
+_KEEP = ("title", "description", "link", "postdate", "category", "address", "roadAddress", "mapx", "mapy")
 
 
 def _to_int(value) -> int:
@@ -71,10 +110,13 @@ class SearchAdClient:
         }
 
     def keyword_tool(self, hint_keywords: list[str]) -> list[dict]:
-        """힌트 키워드(최대 5개)로 연관 키워드 + 월간 검색량 조회."""
-        uri = "/keywordstool"
+        """힌트 키워드(최대 5개)로 연관 키워드 + 월간 검색량 조회. (6시간 저장)"""
         # 검색광고 API는 키워드 안의 공백을 허용하지 않음
         hints = [k.replace(" ", "") for k in hint_keywords if k.strip()][:5]
+        return [dict(r) for r in _remember(_KW_CACHE, ("kw", tuple(hints)), lambda: self._keyword_tool(hints), 400)]
+
+    def _keyword_tool(self, hints: list[str]) -> list[dict]:
+        uri = "/keywordstool"
         params = {"hintKeywords": ",".join(hints), "showDetail": "1"}
         for attempt in range(4):
             r = self.session.get(
@@ -146,22 +188,31 @@ class OpenApiClient:
         }
 
     def _search(self, kind: str, query: str, display=1, start=1, sort="sim") -> dict:
+        """검색 API 한 번 호출 (6시간 저장 · 필요한 칸만 남김)"""
+        key = (self.ep["base"], kind, query, display, start, sort)
+        return _remember(_CACHE, key, lambda: self._search_raw(kind, query, display, start, sort), 4000)
+
+    def _search_raw(self, kind: str, query: str, display=1, start=1, sort="sim") -> dict:
         # 너무 빨리 부르면(429) 또는 일시 오류(5xx)면 잠깐 쉬었다가 최대 4번 다시 시도
         for attempt in range(5):
             try:
-                r = self.session.get(
-                    self.ep["base"] + self.ep[kind],
-                    params={"query": query, "display": display, "start": start, "sort": sort},
-                    headers=self.headers,
-                    timeout=TIMEOUT,
-                )
+                with _HTTP_SLOTS:
+                    r = self.session.get(
+                        self.ep["base"] + self.ep[kind],
+                        params={"query": query, "display": display, "start": start, "sort": sort},
+                        headers=self.headers,
+                        timeout=TIMEOUT,
+                    )
             except requests.RequestException as e:
                 if attempt == 4:
                     raise RuntimeError(f"검색 API 연결 오류: {e}")
                 time.sleep(0.5 * (attempt + 1))
                 continue
             if r.status_code == 200:
-                return r.json()
+                j = r.json()
+                keep = ("postdate",) if sort == "date" else _KEEP  # 날짜순은 작성일만 쓴다
+                j["items"] = [{k: it[k] for k in keep if k in it} for it in j.get("items", [])]
+                return j
             if r.status_code in (429, 500, 502, 503, 504) and attempt < 4:
                 time.sleep(0.6 * (attempt + 1))
                 continue
@@ -188,28 +239,48 @@ class OpenApiClient:
     def blog_recent_count(self, query: str, days: int = 30, max_pages: int = 10) -> tuple[int, bool]:
         """
         최근 N일 블로그 발행량.
-        날짜순 100개씩 최대 1,000개까지 확인한다(API 한도).
+        날짜순 100개씩 최대 1,000개까지 확인한다(API 한도). 첫 쪽이 모두 N일 안이면 다음 쪽들을 3개씩 동시에 받는다.
         1,000개가 모두 N일 이내면 발행 속도로 추정하고 is_estimate=True 를 돌려준다.
         """
         cutoff = date.today() - timedelta(days=days)
-        count = 0
-        oldest = None
-        for page in range(max_pages):
-            data = self._search("blog", query, display=100, start=page * 100 + 1, sort="date")
-            items = data.get("items", [])
-            if not items:
-                return count, False
+
+        def page(p: int) -> list[dict]:
+            return self._search("blog", query, display=100, start=p * 100 + 1, sort="date").get("items", [])
+
+        def scan(items: list[dict]) -> tuple[int, bool, date | None]:
+            """(N일 안 글 수, 여기서 끝났는지, 가장 오래된 날짜)"""
+            c, oldest = 0, None
             for it in items:
                 try:
                     d = datetime.strptime(it.get("postdate", ""), "%Y%m%d").date()
                 except ValueError:
                     continue
                 if d < cutoff:
-                    return count, False
-                count += 1
+                    return c, True, oldest
+                c += 1
                 oldest = d
-            if len(items) < 100:
-                return count, False
+            return c, len(items) < 100, oldest
+
+        count, oldest = 0, None
+        first = page(0)
+        if not first:
+            return 0, False
+        c, stop, o = scan(first)
+        count, oldest = c, o
+        if stop:
+            return count, False
+        p = 1
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            while p < max_pages:
+                batch = list(range(p, min(p + 3, max_pages)))
+                for items in ex.map(page, batch):
+                    if not items:
+                        return count, False
+                    c, stop, o = scan(items)
+                    count, oldest = count + c, o or oldest
+                    if stop:
+                        return count, False
+                p += len(batch)
         # 1,000개를 다 봤는데도 N일 이내 → 발행 속도로 환산 (경과 시간을 소수 일 단위로)
         if oldest is None:
             return count, False

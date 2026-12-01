@@ -21,8 +21,8 @@ import storage as _st
 for _m in (_na, _cf, _rg, _an, _st):
     importlib.reload(_m)
 
-from analyzer import (discover, discover_place, discover_region, is_place_name, keyword_detail, looks_like_place,
-                      sat_level)
+from analyzer import (discover, discover_place, discover_region, discover_similar, is_place_name, keyword_detail,
+                      looks_like_place, sat_level)
 from region import parse_region, region_label
 from config import load_env, save_env
 from naver_api import OpenApiClient, SearchAdClient
@@ -382,6 +382,9 @@ if submitted:
     st.session_state["place_out"] = None
     st.session_state["place_opts"] = None
     st.session_state["run_place"] = is_place
+    st.session_state["sim_out"] = None
+    st.session_state["sim_opts"] = None
+    st.session_state["run_sim"] = not is_place  # 업장 이름이 아니면 비슷한 키워드도 자동으로 찾는다
 
 detail = st.session_state.get("detail")
 if not detail:
@@ -389,8 +392,8 @@ if not detail:
     st.stop()
 
 row = detail["row"]
-tab1, tab2, tab4, tab5, tab3 = st.tabs(["기본 정보", "🏆 황금 키워드 추천", "📍 지역 키워드", "🏪 업장 키워드",
-                                        "트렌드 분석"])
+tab1, tab2, tab6, tab4, tab5, tab3 = st.tabs(["기본 정보", "🏆 황금 키워드 추천", "🔁 비슷한 키워드", "📍 지역 키워드",
+                                              "🏪 업장 키워드", "트렌드 분석"])
 
 # ---------------------------------------------------------------- 탭1: 기본 정보
 with tab1:
@@ -541,6 +544,77 @@ with tab2:
                     "- 검색량 점수: 월 1천 회=30점, 1만 회=40점, 10만 회 이상=50점\n"
                     "- 경쟁 점수: 검색량 대비 글이 적을수록 높음 (포화지수 0%=50점)\n"
                     "- 그래서 **찾는 사람은 꽤 많은데 글은 적은** 키워드가 위로 올라옵니다."
+                )
+
+# ---------------------------------------------------------------- 탭6: 비슷한 키워드
+with tab6:
+    sopts = (detail["keyword"], min_volume, max_keywords, count_recent, _an.SIMILAR_VERSION)
+    sfresh = st.session_state.get("sim_out") is not None and st.session_state.get("sim_opts") == sopts
+    if not sfresh:
+        run_now = st.session_state.pop("run_sim", False)
+        if st.button("🔁 비슷한 키워드 찾기", type="primary") or run_now:
+            bar = st.progress(0.0, text="연관 키워드 모으고 블로그 글 겹침 확인 중… (30초~1분)")
+            try:
+                sout = cached("similar", sopts, lambda: remembered(discover_similar(
+                    SearchAdClient(ad_key, ad_secret, ad_cid), OpenApiClient(cid, csec, provider),
+                    detail["keyword"], min_volume, max_keywords, count_recent,
+                    progress=lambda d, t: bar.progress(d / t, text=f"발행량 조회 중… {d}/{t}"),
+                ), lambda v: _st.rows_from_table("비슷한 키워드", detail["keyword"], v[0])))
+            except Exception as e:
+                bar.empty()
+                st.error(f"오류: {type(e).__name__} {e}")
+                st.stop()
+            bar.empty()
+            st.session_state["sim_out"], st.session_state["sim_opts"] = sout, sopts
+            st.rerun()
+        else:
+            st.caption(f"‘{detail['keyword']}’와 같은 뜻·같은 주제로 사람들이 바꿔서 검색하는 키워드를 검색량 많은 순으로 찾습니다. "
+                       "(예: 단체복 제작 → 단체티 제작·반티 제작 / 맥 립스틱 → 맥 화장품)")
+
+    sout = st.session_state.get("sim_out")
+    if sfresh and sout is not None:
+        sdf, sinfo = sout
+        if sdf.empty:
+            st.info("비슷한 키워드를 찾지 못했습니다. 왼쪽 ‘최소 월간 검색량’을 낮춰 보세요.")
+        else:
+            seed = sinfo.get("seed")
+            st.caption(f"연관 키워드 {sinfo.get('collected', 0)}개 중 {sinfo.get('checked', 0)}개의 블로그 글을 비교해 "
+                       f"비슷한 키워드 {len(sdf)}개를 찾았습니다"
+                       + (f" · 검색어 ‘{detail['keyword']}’ 월간 검색량 {fmt(seed['월간 검색량'])}" if seed else ""))
+            st.markdown("#### 🔁 비슷하게 검색하는 키워드 (검색량 많은 순)")
+            chips = "".join(f'<span class="kf-chip">{escape(k)}<b>{fmt(v)}</b></span>'
+                            for k, v in zip(sdf["키워드"].head(24), sdf["월간 검색량"].head(24)))
+            st.markdown(f'<div class="kf-chips">{chips}</div>', unsafe_allow_html=True)
+            st.markdown("#### 🏆 그중 쓰기 좋은 키워드 TOP 12 (추천점수 순)")
+            st.caption("검색량은 많은데 글은 적은 순서 · 모든 숫자는 한 달 기준 · * 표시 = 글이 많아 발행 속도로 추정")
+            st.markdown(rec_cards(sdf.sort_values("추천점수", ascending=False).head(12).to_dict("records")),
+                        unsafe_allow_html=True)
+
+            s1, s2 = st.columns([4, 1])
+            pick_kw = s1.selectbox("비슷한 키워드 자세히 보기", sdf["키워드"].tolist(), label_visibility="collapsed",
+                                   key="sim_pick")
+            if s2.button("🔎 상세 분석", use_container_width=True, key="sim_go"):
+                st.session_state["pending_query"] = pick_kw
+                st.rerun()
+
+            st.markdown("#### 전체 목록")
+            cols = ["키워드", "월간 검색량", "비슷한 근거", "블로그 겹침(%)", "추천점수", "경쟁도"] + MONTH_COLS[1:]
+            full = sdf[[c for c in cols if c in sdf.columns]]
+            st.dataframe(full, use_container_width=True, hide_index=True, height=480,
+                         column_config={**MONTH_CFG, "블로그 겹침(%)": st.column_config.NumberColumn(format="%d%%")})
+            buf = io.BytesIO()
+            full.to_excel(buf, index=False, sheet_name="비슷한키워드")
+            st.download_button("⬇️ 비슷한 키워드 엑셀 다운로드", buf.getvalue(), f"{detail['keyword']}_비슷한키워드.xlsx",
+                               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            with st.expander("ℹ️ ‘비슷하다’는 어떻게 판단하나요?"):
+                st.markdown(
+                    "글자가 달라도(단체복 ↔ 단체티 ↔ 반티) 찾을 수 있도록, 단어가 들어 있는지 대신 아래 근거로 판단합니다.\n"
+                    "- **블로그 겹침**: 두 키워드로 블로그를 검색했을 때 상위 50개 글이 겹치는 비율. "
+                    "같은 주제면 같은 글이 나옵니다. **6% 이상**이면 비슷한 키워드로 봅니다.\n"
+                    "- **같은 틀**: 앞말 또는 뒷말이 같은 키워드 (‘반티 **제작**’, ‘**맥** 화장품’)\n"
+                    "- **연관 반복**: 검색어의 연관 키워드에도, 그 연관 키워드들의 연관 키워드에도 나오는 것\n"
+                    "- 블로그 겹침 6% 이상이거나, ‘같은 틀’과 ‘연관 반복’을 함께 만족하면 넣습니다.\n"
+                    "- 네이버 연관 키워드는 검색광고 API에서 가져오며, 최소 월간 검색량보다 적은 키워드는 뺍니다."
                 )
 
 # ---------------------------------------------------------------- 탭4: 지역 키워드

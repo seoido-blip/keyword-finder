@@ -68,7 +68,7 @@ def enrich_with_documents(
     df: pd.DataFrame,
     count_recent: bool = True,
     include_cafe: bool = True,
-    workers: int = 8,
+    workers: int = 12,
     progress: Callable[[int, int], None] | None = None,
 ) -> pd.DataFrame:
     """
@@ -484,7 +484,7 @@ def _lookup(ad: SearchAdClient, hints: list[str], rows: dict[str, dict]) -> list
 
 
 def verify_neighborhoods(api: OpenApiClient, r: dict, cands: list[tuple[str, str]], progress=None,
-                         workers: int = 6) -> tuple[list[tuple[str, str]], list[str]]:
+                         workers: int = 12) -> tuple[list[tuple[str, str]], list[str]]:
     """
     블로그 검색 결과 수로 동네·명소가 내 지역 것인지 확인한다. (실데이터로 맞춘 기준)
     ① '대구 X' 글이 'X' 글의 20% 이상 (키워드에 '대구'가 붙어 있으면 8%, 시·도만 입력했으면 30%)
@@ -556,7 +556,7 @@ def infer_region(api: OpenApiClient, place: str, category: str) -> dict | None:
     if alone <= 0:
         return None
     sidos = list(REGIONS)
-    with ThreadPoolExecutor(max_workers=5) as ex:
+    with ThreadPoolExecutor(max_workers=10) as ex:
         counts = dict(zip(sidos, ex.map(lambda sd: total(f"{sd} {place}"), sidos)))
     ranked = sorted(counts, key=counts.get, reverse=True)
     best, second = ranked[0], ranked[1]
@@ -565,7 +565,7 @@ def infer_region(api: OpenApiClient, place: str, category: str) -> dict | None:
     gus = [g for g in REGIONS[best] if not (best == "인천" and g in ("중구", "동구"))]
     gu = None
     if gus:
-        with ThreadPoolExecutor(max_workers=5) as ex:
+        with ThreadPoolExecutor(max_workers=10) as ex:
             gc = dict(zip(gus, ex.map(lambda g: total(f"{best} {g} {place}"), gus)))
         gr = sorted(gc, key=gc.get, reverse=True)
         if gc[gr[0]] > 0 and (len(gr) == 1 or gc[gr[0]] >= 1.3 * gc[gr[1]]):

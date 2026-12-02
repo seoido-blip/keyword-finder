@@ -240,6 +240,34 @@ def _shared_cache() -> dict:
 CACHE_TTL = 6 * 3600
 
 
+@st.cache_resource
+def _executor():
+    """검색 한 번에 모든 탭 분석을 동시에 돌리는 작업자 (모든 사용자 공용)"""
+    from concurrent.futures import ThreadPoolExecutor
+    return ThreadPoolExecutor(max_workers=12)
+
+
+def cache_has(kind: str, key: tuple) -> bool:
+    import time as _t
+    hit = _shared_cache().get((kind,) + key)
+    return bool(hit and _t.time() - hit[0] < CACHE_TTL)
+
+
+def take_job(kind: str, opts: tuple, label: str):
+    """검색할 때 미리 시작해 둔 분석이 있으면 끝날 때까지 기다렸다가 [결과] 를 돌려준다 (없으면 None)."""
+    job = st.session_state.get("jobs", {}).get(kind)
+    if not job or job[0] != opts:
+        return None
+    with st.spinner(label):
+        val = job[1].result()  # 오류가 났으면 여기서 다시 일어나 화면에 보인다
+    st.session_state["jobs"].pop(kind, None)
+    return [val]
+
+
+def menus_of(text: str) -> tuple:
+    return tuple(m.strip() for m in (text or "").replace("·", ",").split(",") if m.strip())
+
+
 def cached(kind: str, key: tuple, fn):
     import time as _t
     store = _shared_cache()
@@ -336,6 +364,53 @@ def remembered(value, to_rows):
     return value
 
 
+# ---------------------------------------------------------------- 탭별 분석 옵션 · 동시 실행
+def disc_opts(k: str) -> tuple:
+    return (k, deep, match, min_volume, max_keywords, count_recent)
+
+
+def sim_opts(k: str) -> tuple:
+    return (k, min_volume, max_keywords, count_recent, _an.SIMILAR_VERSION)
+
+
+def reg_opts(k: str) -> tuple:
+    return (k, min_volume, max_hoods, count_recent)
+
+
+def place_opts(k: str, menus: tuple) -> tuple:
+    # 계산 방식(PLACE_VERSION)이 바뀌면 6시간 저장 결과 대신 새로 계산한다
+    return (k, min_volume, max_keywords, count_recent, menus, _an.PLACE_VERSION)
+
+
+def start_jobs(kw: str, is_place: bool) -> dict:
+    """
+    검색 한 번에 필요한 탭 분석(황금·비슷한·지역·업장)을 동시에 시작한다.
+    예전에는 탭이 하나 끝나야 다음 탭을 시작해서 기다리는 시간이 모두 더해졌다.
+    """
+    ex, jobs = _executor(), {}
+
+    def clients():
+        return SearchAdClient(ad_key, ad_secret, ad_cid), OpenApiClient(cid, csec, provider)
+
+    def go(kind: str, opts: tuple, fn):
+        if not cache_has(kind, opts):  # 6시간 안에 같은 분석을 했으면 그 결과를 쓴다
+            jobs[kind] = (opts, ex.submit(fn))
+
+    if auto_disc:
+        go("disc", disc_opts(kw), lambda: discover(*clients(), kw, deep, match, min_volume, max_keywords, count_recent))
+    if not is_place:
+        go("similar", sim_opts(kw), lambda: discover_similar(*clients(), kw, min_volume, max_keywords, count_recent))
+    reg = parse_region(kw)
+    if auto_reg and not is_place and not (reg and not reg["category"]):
+        go("region", reg_opts(kw), lambda: discover_region(*clients(), kw, min(min_volume, 50), max_hoods,
+                                                           count_recent))
+    if is_place:
+        menus = menus_of(st.session_state.get("place_menus", ""))
+        go("place", place_opts(kw, menus), lambda: discover_place(*clients(), kw, min(min_volume, 30), max_keywords,
+                                                                   count_recent, menus=list(menus)))
+    return jobs
+
+
 # ---------------------------------------------------------------- 검색창
 st.markdown('<div class="kf-head"><b>🔑 KEYWORD FINDER</b><span>네이버 키워드 검색량 · 발행량 · 포화지수</span></div>',
             unsafe_allow_html=True)
@@ -362,6 +437,10 @@ if submitted:
         st.stop()
     ad = SearchAdClient(ad_key, ad_secret, ad_cid)
     api = OpenApiClient(cid, csec, provider)
+    kw = query.strip()
+    # '부산 해운대 스미스씨네농장' 또는 지역 없이 '스미스씨네농장'만 넣어도 업장으로 알아본다
+    is_place = looks_like_place(kw) or (parse_region(kw) is None and is_place_name(api, kw))
+    st.session_state["jobs"] = start_jobs(kw, is_place)  # 탭별 분석을 기본 정보와 동시에 시작
     try:
         with st.spinner(f"‘{query.strip()}’ 분석 중… (10~30초)"):
             detail = cached("detail", (query.strip(),), lambda: remembered(keyword_detail(ad, api, query.strip()), _st.rows_from_detail))
@@ -374,9 +453,6 @@ if submitted:
     st.session_state["run_disc"] = auto_disc
     st.session_state["reg_out"] = None
     st.session_state["reg_opts"] = None
-    # '부산 해운대 스미스씨네농장' 또는 지역 없이 '스미스씨네농장'만 넣어도 업장으로 알아본다
-    is_place = looks_like_place(query.strip()) or (parse_region(query.strip()) is None
-                                                  and is_place_name(api, query.strip()))
     st.session_state["is_place"] = is_place
     st.session_state["run_reg"] = auto_reg and not is_place  # 업장 이름이면 지역 키워드 대신 업장 키워드
     st.session_state["place_out"] = None
@@ -458,7 +534,7 @@ with tab1:
 
 # ---------------------------------------------------------------- 탭2: 황금 키워드 추천
 with tab2:
-    opts = (detail["keyword"], deep, match, min_volume, max_keywords, count_recent)
+    opts = disc_opts(detail["keyword"])
     fresh = st.session_state.get("disc_df") is not None and st.session_state.get("disc_opts") == opts
     if not fresh:
         if st.session_state.get("disc_opts") is not None:
@@ -467,7 +543,8 @@ with tab2:
         if st.button("🏆 황금 키워드 찾기", type="primary") or run_now:
             bar = st.progress(0.0, text="연관 키워드 수집 중…")
             try:
-                df, info = cached("disc", opts, lambda: remembered(discover(
+                pre = take_job("disc", opts, "황금 키워드 찾는 중… (다른 탭도 함께 분석하고 있어요)")
+                df, info = cached("disc", opts, lambda: remembered(pre[0] if pre else discover(
                     SearchAdClient(ad_key, ad_secret, ad_cid), OpenApiClient(cid, csec, provider),
                     detail["keyword"], deep, match, min_volume, max_keywords, count_recent,
                     progress=lambda d, t: bar.progress(d / t, text=f"발행량 조회 중… {d}/{t}"),
@@ -548,14 +625,15 @@ with tab2:
 
 # ---------------------------------------------------------------- 탭6: 비슷한 키워드
 with tab6:
-    sopts = (detail["keyword"], min_volume, max_keywords, count_recent, _an.SIMILAR_VERSION)
+    sopts = sim_opts(detail["keyword"])
     sfresh = st.session_state.get("sim_out") is not None and st.session_state.get("sim_opts") == sopts
     if not sfresh:
         run_now = st.session_state.pop("run_sim", False)
         if st.button("🔁 비슷한 키워드 찾기", type="primary") or run_now:
             bar = st.progress(0.0, text="연관 키워드 모으고 블로그 글 겹침 확인 중… (30초~1분)")
             try:
-                sout = cached("similar", sopts, lambda: remembered(discover_similar(
+                pre = take_job("similar", sopts, "비슷한 키워드 찾는 중…")
+                sout = cached("similar", sopts, lambda: remembered(pre[0] if pre else discover_similar(
                     SearchAdClient(ad_key, ad_secret, ad_cid), OpenApiClient(cid, csec, provider),
                     detail["keyword"], min_volume, max_keywords, count_recent,
                     progress=lambda d, t: bar.progress(d / t, text=f"발행량 조회 중… {d}/{t}"),
@@ -630,14 +708,15 @@ with tab4:
             st.caption(f"📍 인식된 지역: **{region_label(reg)}** · 업종: **{reg['category']}**")
         else:
             st.caption("📍 검색어에 행정구역 이름이 없어, 블로그 언급으로 어느 지역인지 찾아봅니다.")
-        ropts = (detail["keyword"], min_volume, max_hoods, count_recent)
+        ropts = reg_opts(detail["keyword"])
         rfresh = st.session_state.get("reg_out") is not None and st.session_state.get("reg_opts") == ropts
         if not rfresh:
             run_now = st.session_state.pop("run_reg", False)
             if st.button("📍 지역 키워드 찾기", type="primary") or run_now:
                 bar = st.progress(0.0, text="지역 확인·동네 키워드 수집 중… (1~3분)")
                 try:
-                    out = cached("region", ropts, lambda: remembered(discover_region(
+                    pre = take_job("region", ropts, "지역 키워드 찾는 중…")
+                    out = cached("region", ropts, lambda: remembered(pre[0] if pre else discover_region(
                         SearchAdClient(ad_key, ad_secret, ad_cid), OpenApiClient(cid, csec, provider),
                         detail["keyword"], min(min_volume, 50), max_hoods, count_recent,
                         progress=lambda d, t: bar.progress(d / t, text=f"동네 확인·발행량 조회 중… {d}/{t}"),
@@ -715,16 +794,16 @@ with tab4:
 with tab5:
     menu_text = st.text_input("🍝 판매 메뉴 (선택)", key="place_menus",
                               placeholder="예: 파스타, 스테이크, 리조또 — 쉼표로 구분. 비워 두면 후기에서 자동으로 찾아요")
-    user_menus = tuple(m.strip() for m in menu_text.replace("·", ",").split(",") if m.strip())
-    # 계산 방식(PLACE_VERSION)이 바뀌면 6시간 저장 결과 대신 새로 계산한다
-    popts = (detail["keyword"], min_volume, max_keywords, count_recent, user_menus, _an.PLACE_VERSION)
+    user_menus = menus_of(menu_text)
+    popts = place_opts(detail["keyword"], user_menus)
     pfresh = st.session_state.get("place_out") is not None and st.session_state.get("place_opts") == popts
     if not pfresh:
         run_now = st.session_state.pop("run_place", False)
         if st.button("🏪 업장 키워드 찾기", type="primary") or run_now:
             bar = st.progress(0.0, text="업장 정보·블로그 글 확인 중… (1~3분)")
             try:
-                pout = cached("place", popts, lambda: remembered(discover_place(
+                pre = take_job("place", popts, "업장 키워드 찾는 중…")
+                pout = cached("place", popts, lambda: remembered(pre[0] if pre else discover_place(
                     SearchAdClient(ad_key, ad_secret, ad_cid), OpenApiClient(cid, csec, provider),
                     detail["keyword"], min(min_volume, 30), max_keywords, count_recent,
                     progress=lambda d, t: bar.progress(d / t, text=f"주변 명소 확인·발행량 조회 중… {d}/{t}"),

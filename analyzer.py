@@ -188,15 +188,17 @@ def keyword_grade(p: float) -> str:
     return "E"
 
 
-def month_search_estimate(api: OpenApiClient, keyword: str, monthly_volume: int, today: date | None = None) -> dict:
+def month_search_estimate(api: OpenApiClient, keyword: str, monthly_volume: int, today: date | None = None,
+                          rows: list[dict] | None = None) -> dict:
     """
     데이터랩 일별 상대값(최근 60일)을 검색광고 API의 최근 30일 검색량에 맞춰 환산해
-    '이번 달 어제까지 검색량'과 '이번 달 말 예상 검색량'을 구한다.
+    '이번 달 어제까지 검색량'과 '이번 달 말 예상 검색량'을 구한다. (rows 를 미리 받아 왔으면 다시 조회하지 않음)
     """
     today = today or date.today()
     end = today - timedelta(days=1)
     start = end - timedelta(days=59)
-    rows = api.datalab_trend(keyword, start=start, end=end, unit="date")
+    if rows is None:
+        rows = api.datalab_trend(keyword, start=start, end=end, unit="date")
     ratio = {r["period"]: float(r["ratio"]) for r in rows}
     days = [end - timedelta(days=i) for i in range(60)]
     val = lambda d: ratio.get(d.strftime("%Y-%m-%d"), 0.0)
@@ -231,7 +233,15 @@ def month_search_estimate(api: OpenApiClient, keyword: str, monthly_volume: int,
 
 def keyword_detail(ad: SearchAdClient, api: OpenApiClient, keyword: str) -> dict:
     kw = keyword.replace(" ", "")
-    related = ad.keyword_tool([kw])
+    # 검색량·블로그·카페·최근 글·트렌드를 한꺼번에 동시에 조회한다 (차례로 하면 기다리는 시간이 모두 더해짐)
+    end = date.today() - timedelta(days=1)
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        f_rel = ex.submit(ad.keyword_tool, [kw])
+        f_bt, f_ct = ex.submit(api.blog_total, keyword), ex.submit(api.cafe_total, keyword)
+        f_recent = ex.submit(api.blog_recent_count, keyword)
+        f_daily = ex.submit(api.datalab_trend, keyword, start=end - timedelta(days=59), end=end, unit="date")
+        f_month = ex.submit(api.datalab_trend, keyword, months=12, unit="month")
+    related = f_rel.result()
     row = next((r for r in related if r["키워드"].replace(" ", "").lower() == kw.lower()), None)
     if row is None:
         row = {"키워드": keyword, "PC 검색량": 0, "모바일 검색량": 0, "월간 검색량": 0,
@@ -239,9 +249,9 @@ def keyword_detail(ad: SearchAdClient, api: OpenApiClient, keyword: str) -> dict
                "광고 노출수": 0, "광고 경쟁": "-"}
     vol = row["월간 검색량"]
 
-    blog_total = api.blog_total(keyword)
-    cafe_total = api.cafe_total(keyword)
-    blog_30, blog_est = api.blog_recent_count(keyword)
+    blog_total = f_bt.result()
+    cafe_total = f_ct.result()
+    blog_30, blog_est = f_recent.result()
     # 카페 검색 결과에는 작성일이 없어 → 블로그의 '최근 30일 비율'을 카페 누적량에 적용해 추정
     cafe_30 = int(cafe_total * blog_30 / blog_total) if blog_total else 0
     total_30 = blog_30 + cafe_30
@@ -259,8 +269,9 @@ def keyword_detail(ad: SearchAdClient, api: OpenApiClient, keyword: str) -> dict
         "month": {"ok": False}, "trend": [], "trend_error": None,
     }
     try:
-        d["month"] = month_search_estimate(api, keyword, vol)
-        d["trend"] = api.datalab_trend(keyword, months=12, unit="month")
+        daily = f_daily.result()
+        d["month"] = month_search_estimate(api, keyword, vol, rows=daily)
+        d["trend"] = f_month.result()
     except Exception as e:  # 검색어 트렌드 API를 추가하지 않은 경우 등
         d["trend_error"] = str(e)[:200]
     return d

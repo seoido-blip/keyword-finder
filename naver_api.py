@@ -36,7 +36,7 @@ _CACHE: dict = globals().get("_CACHE") or {}        # 검색 API (작은 값, �
 _KW_CACHE: dict = globals().get("_KW_CACHE") or {}  # 검색광고 연관 키워드 (큰 값, 최대 400개)
 _LOCK = globals().get("_LOCK") or threading.Lock()
 # 검색 API 동시 요청 수 제한 (너무 많이 몰리면 429 오류)
-_HTTP_SLOTS = globals().get("_HTTP_SLOTS") or threading.BoundedSemaphore(10)
+_HTTP_SLOTS = globals().get("_HTTP_SLOTS") or threading.BoundedSemaphore(12)
 
 
 def _remember(store: dict, key, fn, limit: int):

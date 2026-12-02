@@ -310,38 +310,34 @@ def test_place_keywords():
 
 
 def test_similar_keywords():
-    """'단체복 제작' → 글자가 달라도 같은 주제(단체티 제작·반티 제작)는 찾고, 다른 주제(맥북·단체 여행)는 뺀다."""
+    """'단체복 제작' → 글자가 달라도 함께 언급되는 연관 키워드(단체티 제작·반티 제작)는 찾고, 관련 없는 것(단체 여행)은 뺀다."""
     vol = {"단체복제작": (1000, 5000), "단체티제작": (3000, 12000), "반티제작": (2000, 15000),
            "단체복": (800, 4000), "단체여행": (5000, 20000), "티셔츠제작": (1500, 6000), "현수막제작": (4000, 9000),
            "작은검색": (10, 20)}
     rel = {"단체복제작": ["단체복제작", "단체티제작", "반티제작", "단체복", "단체여행", "현수막제작", "작은검색"],
            "단체티제작": ["단체티제작", "티셔츠제작", "반티제작"], "반티제작": ["반티제작", "현수막제작"]}
-    # 블로그 검색 결과(글 주소): 같은 주제끼리 겹친다
-    shirt = [f"s{i}" for i in range(50)]
-    links = {"단체복 제작": shirt, "단체티제작": shirt[:20] + [f"t{i}" for i in range(30)],
-             "반티제작": shirt[10:15] + [f"b{i}" for i in range(45)], "단체복": shirt[:4] + [f"c{i}" for i in range(46)],
-             "단체여행": [f"v{i}" for i in range(50)], "티셔츠제작": shirt[:2] + [f"x{i}" for i in range(48)],
-             "현수막제작": [f"h{i}" for i in range(50)]}
-    fake = FakeNaver(vol, rel, blog_total=lambda q: 3000, recent={k: 1 for k in vol})
+    # '단체복 제작' 블로그 글 10,000개 중 후보를 함께 언급한 글 수
+    together = {"단체티제작": 4000, "반티제작": 1000, "단체복": 800, "단체여행": 50, "티셔츠제작": 200, "현수막제작": 0}
 
-    class S(FakeNaver):
-        def get(self, url, params=None, headers=None, timeout=None):
-            if "blog" in url and params.get("display") == 50 and params.get("sort") == "sim":
-                return R({"items": [{"link": x} for x in links.get(params["query"], [])]})
-            return fake.get(url, params, headers, timeout)
+    def blog_total(q):
+        if q == "단체복 제작":
+            return 10000
+        if q.startswith("단체복 제작 "):
+            return together.get(q.split(" ", 2)[2], 0)
+        return 3000
 
-    s = S(vol, rel, blog_total=lambda q: 3000)
+    s = FakeNaver(vol, rel, blog_total=blog_total, recent={k: 1 for k in vol})
     df, info = analyzer.discover_similar(SearchAdClient("k", "s", "1", session=s), OpenApiClient("i", "c", session=s),
                                          "단체복 제작", min_volume=100)
     got = df.set_index("키워드")
     assert info["tokens"] == ["단체복", "제작"]
-    assert {"단체티제작", "반티제작", "단체복"} <= set(got.index), set(got.index)  # 블로그 겹침 40%·10%·8%
-    assert "단체여행" not in got.index  # 앞말(단체)만 같고 다른 주제
+    assert {"단체티제작", "반티제작", "단체복"} <= set(got.index), set(got.index)  # 함께 언급 40%·10%·8%
+    assert "단체여행" not in got.index  # 함께 언급 0.5% → 관련 없음
     assert "현수막제작" in got.index and "뒷말 같음(제작)" in got.loc["현수막제작", "비슷한 근거"]  # 같은 틀 + 연관 반복
-    assert "티셔츠제작" not in got.index  # 2단계 연관에만 나오고 블로그 겹침도 4%뿐 → 근거 부족
+    assert "티셔츠제작" not in got.index  # 2단계 연관에만 나오고 함께 언급 2%뿐 → 근거 부족
     assert "작은검색" not in got.index  # 검색량 기준 미만
-    assert list(got["월간 검색량"]) == sorted(got["월간 검색량"], reverse=True)  # 검색량 많은 순
-    assert "블로그 겹침 40%" in got.loc["단체티제작", "비슷한 근거"]
+    assert "함께 언급 40%" in got.loc["단체티제작", "비슷한 근거"] and got.loc["단체티제작", "함께 언급(%)"] == 40.0
+    assert list(df["추천점수"]) == sorted(df["추천점수"], reverse=True)  # 검색량 많고 글 적은 순(추천점수)
 
 
 def test_recent_count_same_as_before():

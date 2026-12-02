@@ -468,7 +468,7 @@ if not detail:
     st.stop()
 
 row = detail["row"]
-tab1, tab2, tab6, tab4, tab5, tab3 = st.tabs(["기본 정보", "🏆 황금 키워드 추천", "🔁 비슷한 키워드", "📍 지역 키워드",
+tab1, tab2, tab6, tab4, tab5, tab3 = st.tabs(["기본 정보", "🏆 황금 키워드 추천", "🔁 연관 키워드", "📍 지역 키워드",
                                               "🏪 업장 키워드", "트렌드 분석"])
 
 # ---------------------------------------------------------------- 탭1: 기본 정보
@@ -629,15 +629,15 @@ with tab6:
     sfresh = st.session_state.get("sim_out") is not None and st.session_state.get("sim_opts") == sopts
     if not sfresh:
         run_now = st.session_state.pop("run_sim", False)
-        if st.button("🔁 비슷한 키워드 찾기", type="primary") or run_now:
-            bar = st.progress(0.0, text="연관 키워드 모으고 블로그 글 겹침 확인 중… (30초~1분)")
+        if st.button("🔁 연관 키워드 찾기", type="primary") or run_now:
+            bar = st.progress(0.0, text="연관 키워드 모으고 블로그 함께 언급 확인 중… (30초~1분)")
             try:
-                pre = take_job("similar", sopts, "비슷한 키워드 찾는 중…")
+                pre = take_job("similar", sopts, "연관 키워드 찾는 중…")
                 sout = cached("similar", sopts, lambda: remembered(pre[0] if pre else discover_similar(
                     SearchAdClient(ad_key, ad_secret, ad_cid), OpenApiClient(cid, csec, provider),
                     detail["keyword"], min_volume, max_keywords, count_recent,
                     progress=lambda d, t: bar.progress(d / t, text=f"발행량 조회 중… {d}/{t}"),
-                ), lambda v: _st.rows_from_table("비슷한 키워드", detail["keyword"], v[0])))
+                ), lambda v: _st.rows_from_table("연관 키워드", detail["keyword"], v[0])))
             except Exception as e:
                 bar.empty()
                 st.error(f"오류: {type(e).__name__} {e}")
@@ -646,53 +646,59 @@ with tab6:
             st.session_state["sim_out"], st.session_state["sim_opts"] = sout, sopts
             st.rerun()
         else:
-            st.caption(f"‘{detail['keyword']}’와 같은 뜻·같은 주제로 사람들이 바꿔서 검색하는 키워드를 검색량 많은 순으로 찾습니다. "
-                       "(예: 단체복 제작 → 단체티 제작·반티 제작 / 맥 립스틱 → 맥 화장품)")
+            st.caption(f"‘{detail['keyword']}’와 함께 검색·언급되는 연관 키워드를 넓게 모아 **검색량은 많고 블로그 글은 적은** 순서로 "
+                       "보여줍니다. (예: 보다스테이 → 광안리숙소·광안리호텔 / 단체복 제작 → 반티 제작)")
 
     sout = st.session_state.get("sim_out")
     if sfresh and sout is not None:
         sdf, sinfo = sout
         if sdf.empty:
-            st.info("비슷한 키워드를 찾지 못했습니다. 왼쪽 ‘최소 월간 검색량’을 낮춰 보세요.")
+            st.info("연관 키워드를 찾지 못했습니다. 왼쪽 ‘최소 월간 검색량’을 낮춰 보세요.")
         else:
             seed = sinfo.get("seed")
-            st.caption(f"연관 키워드 {sinfo.get('collected', 0)}개 중 {sinfo.get('checked', 0)}개의 블로그 글을 비교해 "
-                       f"비슷한 키워드 {len(sdf)}개를 찾았습니다"
-                       + (f" · 검색어 ‘{detail['keyword']}’ 월간 검색량 {fmt(seed['월간 검색량'])}" if seed else ""))
-            st.markdown("#### 🔁 비슷하게 검색하는 키워드 (검색량 많은 순)")
+            st.caption(f"연관 키워드 {sinfo.get('collected', 0):,}개 중 검색량 많은 {sinfo.get('checked', 0)}개를 블로그에서 확인해 "
+                       f"관련 있는 {sinfo.get('similar', len(sdf))}개를 찾고, 그중 {len(sdf)}개의 발행량을 조회했습니다"
+                       + (f" · 검색어 ‘{detail['keyword']}’ 월간 검색량 {fmt(seed['월간 검색량'])}" if seed else "")
+                       + " · 더 많이 보려면 왼쪽 ‘발행량을 조회할 후보 수’를 늘리세요.")
+            st.markdown("#### 🏆 검색량 많고 글은 적은 연관 키워드 TOP 12")
+            st.caption("추천점수 순(검색량 점수 50 + 경쟁 점수 50) · 모든 숫자는 한 달 기준 · * 표시 = 글이 많아 발행 속도로 추정")
+            st.markdown(rec_cards(sdf.head(12).to_dict("records")), unsafe_allow_html=True)
+
+            st.markdown("#### 🔎 검색량 많은 순")
+            byv = sdf.sort_values("월간 검색량", ascending=False)
             chips = "".join(f'<span class="kf-chip">{escape(k)}<b>{fmt(v)}</b></span>'
-                            for k, v in zip(sdf["키워드"].head(24), sdf["월간 검색량"].head(24)))
+                            for k, v in zip(byv["키워드"].head(30), byv["월간 검색량"].head(30)))
             st.markdown(f'<div class="kf-chips">{chips}</div>', unsafe_allow_html=True)
-            st.markdown("#### 🏆 그중 쓰기 좋은 키워드 TOP 12 (추천점수 순)")
-            st.caption("검색량은 많은데 글은 적은 순서 · 모든 숫자는 한 달 기준 · * 표시 = 글이 많아 발행 속도로 추정")
-            st.markdown(rec_cards(sdf.sort_values("추천점수", ascending=False).head(12).to_dict("records")),
-                        unsafe_allow_html=True)
 
             s1, s2 = st.columns([4, 1])
-            pick_kw = s1.selectbox("비슷한 키워드 자세히 보기", sdf["키워드"].tolist(), label_visibility="collapsed",
+            pick_kw = s1.selectbox("연관 키워드 자세히 보기", sdf["키워드"].tolist(), label_visibility="collapsed",
                                    key="sim_pick")
             if s2.button("🔎 상세 분석", use_container_width=True, key="sim_go"):
                 st.session_state["pending_query"] = pick_kw
                 st.rerun()
 
             st.markdown("#### 전체 목록")
-            cols = ["키워드", "월간 검색량", "비슷한 근거", "블로그 겹침(%)", "추천점수", "경쟁도"] + MONTH_COLS[1:]
-            full = sdf[[c for c in cols if c in sdf.columns]]
-            st.dataframe(full, use_container_width=True, hide_index=True, height=480,
-                         column_config={**MONTH_CFG, "블로그 겹침(%)": st.column_config.NumberColumn(format="%d%%")})
+            cols = ["추천점수", "경쟁도", "키워드", "월간 검색량", "비슷한 근거", "함께 언급(%)"] + MONTH_COLS[1:]
+            view = sdf[[c for c in cols if c in sdf.columns]]
+            f1, f2 = st.columns([2, 3])
+            grades = [g for g in ["🟢 매우 낮음", "🟢 낮음", "🟡 보통", "🟠 높음", "🔴 매우 높음"] if g in set(view["경쟁도"])]
+            gp = f1.multiselect("경쟁도 필터 (블로그 글이 적을수록 낮음)", grades, default=grades, key="sim_grade")
+            sort_by = f2.radio("정렬", ["추천점수", "월간 검색량", "블로그 포화(%)"], horizontal=True, key="sim_sort")
+            view = view[view["경쟁도"].isin(gp)].sort_values(sort_by, ascending=(sort_by == "블로그 포화(%)"))
+            st.dataframe(view, use_container_width=True, hide_index=True, height=520,
+                         column_config={**MONTH_CFG, "함께 언급(%)": st.column_config.NumberColumn(format="%.1f%%")})
             buf = io.BytesIO()
-            full.to_excel(buf, index=False, sheet_name="비슷한키워드")
-            st.download_button("⬇️ 비슷한 키워드 엑셀 다운로드", buf.getvalue(), f"{detail['keyword']}_비슷한키워드.xlsx",
+            view.to_excel(buf, index=False, sheet_name="연관키워드")
+            st.download_button("⬇️ 연관 키워드 엑셀 다운로드", buf.getvalue(), f"{detail['keyword']}_연관키워드.xlsx",
                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-            with st.expander("ℹ️ ‘비슷하다’는 어떻게 판단하나요?"):
+            with st.expander("ℹ️ ‘관련 있다’는 어떻게 판단하나요?"):
                 st.markdown(
-                    "글자가 달라도(단체복 ↔ 단체티 ↔ 반티) 찾을 수 있도록, 단어가 들어 있는지 대신 아래 근거로 판단합니다.\n"
-                    "- **블로그 겹침**: 두 키워드로 블로그를 검색했을 때 상위 50개 글이 겹치는 비율. "
-                    "같은 주제면 같은 글이 나옵니다. **6% 이상**이면 비슷한 키워드로 봅니다.\n"
+                    "글자가 달라도(보다스테이 ↔ 광안리숙소, 단체복 ↔ 반티) 찾을 수 있도록 아래 근거로 판단합니다.\n"
+                    f"- **함께 언급**: ‘검색어’ 블로그 글 중 그 키워드도 함께 쓴 글의 비율. **{_an.SIMILAR_MIN_CO * 100:.0f}% 이상**이면 넣습니다.\n"
                     "- **같은 틀**: 앞말 또는 뒷말이 같은 키워드 (‘반티 **제작**’, ‘**맥** 화장품’)\n"
-                    "- **연관 반복**: 검색어의 연관 키워드에도, 그 연관 키워드들의 연관 키워드에도 나오는 것\n"
-                    "- 블로그 겹침 6% 이상이거나, ‘같은 틀’과 ‘연관 반복’을 함께 만족하면 넣습니다.\n"
-                    "- 네이버 연관 키워드는 검색광고 API에서 가져오며, 최소 월간 검색량보다 적은 키워드는 뺍니다."
+                    "- **연관 반복**: 검색어의 연관 키워드에도, 그 연관 키워드들의 연관 키워드에도 나오는 것 "
+                    "(‘같은 틀’과 함께면 넣습니다)\n"
+                    f"- 네이버 연관 키워드 중 최소 월간 검색량 이상인 것을 검색량 많은 순으로 최대 {_an.SIMILAR_POOL}개 확인합니다."
                 )
 
 # ---------------------------------------------------------------- 탭4: 지역 키워드

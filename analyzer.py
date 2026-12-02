@@ -1167,17 +1167,9 @@ def discover_place(
 # 비슷한 키워드: '단체복 제작' → 단체티 제작·반티 제작 / '맥 립스틱' → 맥 화장품·맥 틴트
 # ---------------------------------------------------------------------------
 
-SIMILAR_VERSION = 1  # 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
-SIMILAR_MIN_OVERLAP = 0.06  # 블로그 검색 결과 50개 중 3개 이상 겹치면 같은 주제로 본다
-
-
-def blog_links(api: OpenApiClient, query: str, n: int = 50) -> set[str]:
-    """정확도순 블로그 글 주소 (두 키워드의 결과가 얼마나 겹치는지 볼 때 쓴다)"""
-    return {it.get("link") for it in api.blog_items(query, n) if it.get("link")}
-
-
-def _overlap(a: set[str], b: set[str]) -> float:
-    return len(a & b) / min(len(a), len(b)) if a and b else 0.0
+SIMILAR_VERSION = 2  # 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
+SIMILAR_MIN_CO = 0.03  # 검색어 블로그 글 중 3% 이상이 후보 키워드도 함께 언급하면 연관 키워드로 본다
+SIMILAR_POOL = 150     # 함께 언급을 확인할 후보 수 (연관 키워드 중 검색량 많은 순)
 
 
 def discover_similar(
@@ -1190,12 +1182,12 @@ def discover_similar(
     progress=None,
 ) -> tuple[pd.DataFrame, dict]:
     """
-    검색어와 같은 뜻·같은 주제로 사람들이 바꿔 검색하는 키워드를 검색량 많은 순으로 찾는다.
-    글자가 달라도(단체복 ↔ 단체티 ↔ 반티) 찾을 수 있게, 단어 포함 여부 대신 아래 근거로 판단한다.
-      ① 블로그 겹침: 두 키워드의 블로그 검색 결과(정확도순 50개)가 겹치는 비율 — 같은 주제면 같은 글이 나온다
-      ② 같은 틀: 앞말 또는 뒷말이 같다 ('단체티제작'·'반티제작' ← 뒷말 '제작', '맥화장품' ← 앞말 '맥')
+    검색어와 함께 검색·언급되는 연관 키워드를 넓게 모아, 검색량은 많고 발행량은 적은 순(추천점수)으로 고른다.
+    글자가 달라도(보다스테이 → 광안리숙소·광안리호텔, 단체복 제작 → 반티 제작) 찾을 수 있게 아래 근거로 판단한다.
+      ① 함께 언급: 블로그에서 '검색어 + 후보'로 찾은 글 수 ÷ '검색어'로 찾은 글 수 — 검색어 글의 몇 %가 후보도 말하는지
+      ② 같은 틀: 앞말 또는 뒷말이 같다 ('반티제작' ← 뒷말 '제작', '맥화장품' ← 앞말 '맥')
       ③ 연관 반복: 검색어의 연관 키워드에도, 그 연관 키워드들의 연관 키워드에도 나온다
-    남기는 기준: ①이 6% 이상, 또는 ②와 ③을 함께 만족.
+    남기는 기준: ①이 3% 이상, 또는 ②와 ③을 함께 만족. 후보는 연관 키워드 중 검색량 많은 순 최대 150개를 본다.
     """
     q = _norm(query)
     info: dict = {"seed": None, "tokens": [], "collected": 0, "checked": 0}
@@ -1222,39 +1214,46 @@ def discover_similar(
         return ""
 
     cands = [k for k, r in rows.items() if k != q and r["월간 검색량"] >= min_volume]
-    # 블로그 겹침은 호출이 들어가므로: 같은 틀·연관 반복인 것 먼저, 그다음 검색량 순으로 최대 max_check+20개만 본다
+    # 같은 틀·연관 반복인 것 먼저, 그다음 검색량 많은 순으로 최대 SIMILAR_POOL 개
     cands.sort(key=lambda k: (bool(frame(k)), seen.get(k, 0) >= 2, rows[k]["월간 검색량"]), reverse=True)
-    cands = cands[:max_check + 20]
+    cands = cands[:max(SIMILAR_POOL, max_check)]
     info["checked"] = len(cands)
     if not cands:
         return pd.DataFrame(), info
 
     try:
-        base = blog_links(api, query)
+        base = api.blog_total(query)
     except Exception:
-        base = set()
-    with ThreadPoolExecutor(max_workers=5) as ex:
-        def ov(k: str) -> float:
-            try:
-                return _overlap(base, blog_links(api, rows[k]["키워드"]))
-            except Exception:
-                return 0.0
-        overlaps = dict(zip(cands, ex.map(ov, cands))) if base else {k: 0.0 for k in cands}
+        base = 0
+
+    def co(k: str) -> float:
+        """검색어 블로그 글 중 후보도 함께 언급하는 비율"""
+        if not base:
+            return 0.0
+        try:
+            return min(1.0, api.blog_total(f"{query} {rows[k]['키워드']}") / base)
+        except Exception:
+            return 0.0
+
+    with ThreadPoolExecutor(max_workers=12) as ex:
+        cos = dict(zip(cands, ex.map(co, cands)))
 
     keep = []
     for k in cands:
-        fr, rep, o = frame(k), seen.get(k, 0) >= 2, overlaps[k]
-        if o >= SIMILAR_MIN_OVERLAP or (fr and rep):
-            why = [x for x in [f"블로그 겹침 {o * 100:.0f}%" if o >= SIMILAR_MIN_OVERLAP else "", fr,
+        fr, rep, c = frame(k), seen.get(k, 0) >= 2, cos[k]
+        if c >= SIMILAR_MIN_CO or (fr and rep):
+            why = [x for x in [f"함께 언급 {c * 100:.0f}%" if c >= SIMILAR_MIN_CO else "", fr,
                                "연관 반복" if rep else ""] if x]
-            keep.append({**rows[k], "블로그 겹침(%)": round(o * 100), "비슷한 근거": " · ".join(why)})
+            keep.append({**rows[k], "함께 언급(%)": round(c * 100, 1), "비슷한 근거": " · ".join(why)})
     info["similar"] = len(keep)
     if not keep:
         return pd.DataFrame(), info
+    # 발행량 조회는 검색량 많은 순으로 max_check 개 (조회 시간이 길어서)
     df = pd.DataFrame(keep).sort_values("월간 검색량", ascending=False).head(max_check).reset_index(drop=True)
     df["시드"] = False
     df = enrich_with_documents(api, df, count_recent, True, progress=progress)
     info["failed"] = df.loc[df["오류"].notna(), "키워드"].tolist()
     df = df[df["오류"].isna()].copy()
     df["추천점수"] = [recommend_score(v, s, count_recent) for v, s in zip(df["월간 검색량"], df["포화지수(%)"])]
-    return df.sort_values("월간 검색량", ascending=False).reset_index(drop=True), info
+    # 검색량은 많고 발행량은 적은 순 = 추천점수 순
+    return df.sort_values(["추천점수", "월간 검색량"], ascending=False).reset_index(drop=True), info

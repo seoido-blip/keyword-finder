@@ -144,9 +144,13 @@ def rec_cards(records: list[dict], name_col: str = "키워드", rank_label: str 
     html = '<div class="kf-grid">'
     for i, rd in enumerate(records, 1):
         lv, color = sat_level(rd.get("전체 포화(%)", rd.get("포화지수(%)", 0)))
-        title = rd[name_col]
+        spaced = str(rd.get("띄어쓰기") or "").startswith("␣")
+        title = rd.get("추천 표기") or rd[name_col] if name_col == "키워드" else rd[name_col]
         sub = (f'<div class="rk" style="margin:-6px 0 8px">{escape(rd["키워드"])}</div>'
                if name_col != "키워드" else "")
+        if spaced:  # '맥허그미' 보다 '맥 허그미' 로 쓰는 게 블로그 글이 적다
+            sub += (f'<div class="rk" style="margin:-6px 0 8px;color:#1c7ed6">␣ 띄어 쓰기 추천 · 붙여 쓰면 월 블로그 '
+                    f'{fmt(rd["월 블로그 발행"])} → 띄어 쓰면 {fmt(rd["띄어 쓴 월 블로그 발행"])}</div>')
         est = "*" if rd.get("추정") else ""
         tag = ('<span class="tg">🔁 비슷한 표현</span>' if rd.get("출처") == "비슷한 표현" else "")
         html += (
@@ -181,7 +185,12 @@ MONTH_CFG = {
     "블로그 포화(%)": st.column_config.NumberColumn(format="%.2f%%"),
     "카페 포화(%)": st.column_config.NumberColumn(format="%.2f%%"),
     "전체 포화(%)": st.column_config.NumberColumn(format="%.2f%%"),
+    "추천 표기": st.column_config.TextColumn("추천 표기", help="블로그 글이 더 적은 쪽(띄어 쓴 형태 / 붙여 쓴 형태)"),
+    "띄어쓰기": st.column_config.TextColumn("띄어쓰기", help="검색량은 같고, 띄어 쓴 형태의 블로그 글이 20% 넘게 적으면 '띄어 쓰기 추천'"),
+    "띄어 쓴 월 블로그 발행": st.column_config.NumberColumn("띄어 쓴 형태 월 블로그 발행", format="%d"),
 }
+# 띄어쓰기 비교 칸 (네이버 광고 검색량은 띄어쓰기를 구분하지 않아서 같고, 블로그 글 수만 비교한다)
+SPACE_COLS = ["추천 표기", "띄어쓰기", "띄어 쓴 월 블로그 발행"]
 
 
 # ---------------------------------------------------------------- 배포 모드 / 비밀번호
@@ -366,7 +375,7 @@ def remembered(value, to_rows):
 
 # ---------------------------------------------------------------- 탭별 분석 옵션 · 동시 실행
 def disc_opts(k: str) -> tuple:
-    return (k, deep, match, min_volume, max_keywords, count_recent)
+    return (k, deep, match, min_volume, max_keywords, count_recent, _an.SPACING_VERSION)
 
 
 def sim_opts(k: str) -> tuple:
@@ -374,7 +383,7 @@ def sim_opts(k: str) -> tuple:
 
 
 def reg_opts(k: str) -> tuple:
-    return (k, min_volume, max_hoods, count_recent)
+    return (k, min_volume, max_hoods, count_recent, _an.SPACING_VERSION)
 
 
 def place_opts(k: str, menus: tuple) -> tuple:
@@ -588,7 +597,8 @@ with tab2:
                 st.markdown(f'<div class="kf-chips">{chips}</div>', unsafe_allow_html=True)
             st.markdown("#### 🏆 추천 키워드 TOP 12")
             st.caption("모든 숫자는 **한 달 기준**입니다 · 발행량 = 최근 30일 새 글 수 · 포화지수 = 월 발행량 ÷ 월 검색량 "
-                       "(낮을수록 경쟁이 적음) · * 표시 = 글이 많아 발행 속도로 추정")
+                       "(낮을수록 경쟁이 적음) · * 표시 = 글이 많아 발행 속도로 추정 · "
+                       "**파란 글씨 ␣ = 띄어 써서 쓰면 블로그 글이 더 적은 키워드** (예: 맥허그미 → 맥 허그미)")
             st.markdown(html, unsafe_allow_html=True)
 
             s1, s2 = st.columns([4, 1])
@@ -598,7 +608,7 @@ with tab2:
                 st.rerun()
 
             st.markdown("#### 전체 후보")
-            show = ["추천점수", "경쟁도", "키워드", "출처"] + MONTH_COLS + ["광고 경쟁"]
+            show = ["추천점수", "경쟁도", "키워드", *SPACE_COLS, "출처"] + MONTH_COLS + ["광고 경쟁"]
             view = df[[c for c in show if c in df.columns]]
             f1, f2 = st.columns([2, 3])
             grades = [g for g in ["🟢 매우 낮음", "🟢 낮음", "🟡 보통", "🟠 높음", "🔴 매우 높음"]
@@ -669,7 +679,8 @@ with tab6:
                 chips = "".join(f'<span class="kf-chip">{escape(k)}<b>{fmt(vol_of[k])}</b></span>' for k in mined_found[:30])
                 st.markdown(f'<div class="kf-chips">{chips}</div>', unsafe_allow_html=True)
             st.markdown("#### 🏆 검색량 많고 글은 적은 연관 키워드 TOP 12")
-            st.caption("추천점수 순(검색량 점수 50 + 경쟁 점수 50) · 모든 숫자는 한 달 기준 · * 표시 = 글이 많아 발행 속도로 추정")
+            st.caption("추천점수 순(검색량 점수 50 + 경쟁 점수 50) · 모든 숫자는 한 달 기준 · * 표시 = 글이 많아 발행 속도로 추정 · "
+                       "**파란 글씨 ␣ = 띄어 써서 쓰면 블로그 글이 더 적은 키워드** (예: 맥허그미 → 맥 허그미)")
             st.markdown(rec_cards(sdf.head(12).to_dict("records")), unsafe_allow_html=True)
 
             st.markdown("#### 🔎 검색량 많은 순")
@@ -686,7 +697,7 @@ with tab6:
                 st.rerun()
 
             st.markdown("#### 전체 목록")
-            cols = ["추천점수", "경쟁도", "키워드", "월간 검색량", "비슷한 근거", "함께 언급(%)"] + MONTH_COLS[1:]
+            cols = ["추천점수", "경쟁도", "키워드", *SPACE_COLS, "월간 검색량", "비슷한 근거", "함께 언급(%)"] + MONTH_COLS[1:]
             view = sdf[[c for c in cols if c in sdf.columns]]
             f1, f2 = st.columns([2, 3])
             grades = [g for g in ["🟢 매우 낮음", "🟢 낮음", "🟡 보통", "🟠 높음", "🔴 매우 높음"] if g in set(view["경쟁도"])]
@@ -804,7 +815,7 @@ with tab4:
                     st.session_state["pending_query"] = pick_kw
                     st.rerun()
 
-                cols = ["추천점수", "경쟁도", "구분", "지역", "키워드"] + MONTH_COLS
+                cols = ["추천점수", "경쟁도", "구분", "지역", "키워드", *SPACE_COLS] + MONTH_COLS
                 full = rdf[[c for c in cols if c in rdf.columns]]
                 buf = io.BytesIO()
                 full.to_excel(buf, index=False, sheet_name="지역키워드")
@@ -949,7 +960,7 @@ with tab5:
                 st.rerun()
 
             st.markdown("#### 전체 후보")
-            cols = ["추천점수", "경쟁도", "구분", "메뉴", "키워드"] + MONTH_COLS + ["광고 경쟁"]
+            cols = ["추천점수", "경쟁도", "구분", "메뉴", "키워드", *SPACE_COLS] + MONTH_COLS + ["광고 경쟁"]
             full = pdf[[c for c in cols if c in pdf.columns]]
             st.dataframe(full, use_container_width=True, hide_index=True, height=480, column_config=MONTH_CFG)
             buf = io.BytesIO()

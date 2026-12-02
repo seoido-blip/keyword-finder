@@ -450,6 +450,7 @@ def discover(
         recommend_score(v, s, count_recent) for v, s in zip(out["월간 검색량"], out["포화지수(%)"])
     ]
     out = out.sort_values("추천점수", ascending=False).reset_index(drop=True)
+    out = check_spacing(api, out, spacing_words(query, tokens))  # '맥허그미' vs '맥 허그미'
     return out, info
 
 
@@ -697,7 +698,8 @@ def discover_region(
     df = df[df["오류"].isna()].copy()
     df["추천점수"] = [recommend_score(v, s, count_recent) for v, s in zip(df["월간 검색량"], df["포화지수(%)"])]
     metrics = getattr(verify_by_distance if center else verify_neighborhoods, "last_metrics", [])
-    return {"region": r, "df": df.sort_values("추천점수", ascending=False).reset_index(drop=True),
+    df = check_spacing(api, df.sort_values("추천점수", ascending=False).reset_index(drop=True), spacing_words(query))
+    return {"region": r, "df": df,
             "rejected": rejected, "metrics": metrics, "by_distance": bool(center)}
 
 
@@ -986,7 +988,7 @@ def find_similar_places(api: OpenApiClient, name: str, sido: str, gu: str | None
     return out
 
 
-PLACE_VERSION = 4  # 업장 키워드 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
+PLACE_VERSION = 5  # 업장 키워드 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
 
 
 
@@ -1252,7 +1254,8 @@ def discover_place(
     out["info"]["failed"] = df.loc[df["오류"].notna(), "키워드"].tolist()
     df = df[df["오류"].isna()].copy()
     df["추천점수"] = [recommend_score(v, s, count_recent) for v, s in zip(df["월간 검색량"], df["포화지수(%)"])]
-    out["df"] = df.sort_values("추천점수", ascending=False).reset_index(drop=True)
+    out["df"] = check_spacing(api, df.sort_values("추천점수", ascending=False).reset_index(drop=True),
+                              spacing_words(query))
     return out
 
 
@@ -1260,7 +1263,7 @@ def discover_place(
 # 비슷한 키워드: '단체복 제작' → 단체티 제작·반티 제작 / '맥 립스틱' → 맥 화장품·맥 틴트
 # ---------------------------------------------------------------------------
 
-SIMILAR_VERSION = 4  # 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
+SIMILAR_VERSION = 5  # 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
 SIMILAR_MIN_CO = 0.05  # 두 키워드 중 글이 적은 쪽 블로그 글의 5% 이상이 둘을 함께 쓰면 연관 키워드로 본다
 SIMILAR_POOL = 150     # 함께 언급을 확인할 후보 수 (연관 키워드 중 검색량 많은 순)
 # 검색광고 API 에 이 말을 붙여 한 번 더 물어보면 제품·종류 이름(맥립스틱추천 → 맥칠리·맥루비우 …)이 많이 나온다
@@ -1435,4 +1438,99 @@ def discover_similar(
     df = df[df["오류"].isna()].copy()
     df["추천점수"] = [recommend_score(v, s, count_recent) for v, s in zip(df["월간 검색량"], df["포화지수(%)"])]
     # 검색량은 많고 발행량은 적은 순 = 추천점수 순
-    return df.sort_values(["추천점수", "월간 검색량"], ascending=False).reset_index(drop=True), info
+    df = df.sort_values(["추천점수", "월간 검색량"], ascending=False).reset_index(drop=True)
+    return check_spacing(api, df, spacing_words(query, tokens)), info
+
+
+# ---------------------------------------------------------------------------
+# 띄어쓰기 비교: '맥허그미' 와 '맥 허그미' 중 블로그 글이 적은(경쟁이 덜한) 쪽을 알려 준다
+# 네이버 광고 검색량은 띄어쓰기를 구분하지 않으므로 같고, 블로그 글 수만 달라진다.
+# ---------------------------------------------------------------------------
+SPACING_VERSION = 1   # 띄어쓰기 비교 방식이 바뀌면 올린다 (6시간 저장 결과를 새로 계산하게 함)
+SPACING_GAP = 0.8     # 한쪽 글이 다른 쪽의 80% 미만이면 그쪽이 낫다고 본다 (그 사이는 '비슷함')
+SPACING_LIMIT = 30    # 추천 순 상위 몇 개까지 띄어 쓴 형태를 확인할지 (API 호출 절약)
+
+
+def space_form(keyword: str, words) -> str:
+    """
+    알고 있는 단어(검색어 단어·지역·업종·특징어)를 기준으로 키워드를 띄어 쓴다.
+    '맥허그미' → '맥 허그미', '해운대파스타맛집' → '해운대 파스타 맛집'. 나눌 곳이 없으면 ''.
+    """
+    raw = keyword.replace(" ", "")
+    k = raw.lower()
+    ws = sorted({_norm(w) for w in words if w and _norm(w)}, key=len, reverse=True)
+    cuts, start, end = [], 0, len(k)
+    # 뒤에서부터 아는 단어 떼기 ('단체티제작' → '단체티 제작'). 긴 단어부터, 남는 말이 2자 이상일 때만
+    while True:
+        w = next((w for w in ws if k[start:end].endswith(w) and end - start - len(w) >= 2), None)
+        if not w:
+            break
+        end -= len(w)
+        cuts.append(end)
+    while k[start:end] not in ws:  # 앞에서부터 떼기 ('맥허그미' → '맥 허그미'). 남은 말이 아는 단어면 그만
+        w = next((w for w in ws if k.startswith(w, start) and end - start - len(w) >= 2), None)
+        if not w:
+            break
+        start += len(w)
+        cuts.append(start)
+    cuts.sort()
+    if not cuts:
+        return ""
+    bounds = [0] + cuts + [len(k)]
+    return " ".join(raw[a:b] for a, b in zip(bounds, bounds[1:]) if a < b)
+
+
+def spacing_words(query: str, tokens: list[str] | None = None) -> list[str]:
+    """띄어쓰기 기준으로 쓸 단어: 검색어 단어(한 글자 '맥'도) + 지역 이름 + 업종·특징·꾸밈말 (두 글자 이상)"""
+    from region import REGIONS
+    common = (CATEGORY_WORDS | set(TOPIC_VOCAB) | MENU_VOCAB | set(LOCATION_MODIFIERS) | set(SUFFIX_MODIFIERS)
+              | set(SIMILAR_HINT_SUFFIXES) | set(BRAND_SUFFIXES) | {"제작", "업체", "가격", "할인", "판매"})
+    places = set(SIDO_ALIASES) | {_short(g) for gs in REGIONS.values() for g in gs} | {_gu_word(g) for gs in REGIONS.values() for g in gs}
+    words = [t for t in (tokens or []) + query.split() if t]
+    return words + [w for w in common | places if len(w) >= 2]
+
+
+def check_spacing(api: OpenApiClient, df: pd.DataFrame, words, limit: int = SPACING_LIMIT,
+                  workers: int = 12) -> pd.DataFrame:
+    """
+    상위 키워드마다 띄어 쓴 형태('맥 허그미')의 블로그 글 수를 조회해 붙여 쓴 형태와 비교한다.
+    붙인 칸: '띄어 쓴 형태', '띄어 쓴 월 블로그 발행', '띄어쓰기'(띄어 쓰기 추천/붙여 쓰기 추천/비슷함), '추천 표기'
+    """
+    if df is None or df.empty or "키워드" not in df.columns:
+        return df
+    df = df.copy()
+    recent = "월 블로그 발행" in df.columns and df["월 블로그 발행"].notna().any()
+    col = "월 블로그 발행" if recent else "블로그 누적 발행량"
+    df["추천 표기"], df["띄어쓰기"], df["띄어 쓴 형태"], df["띄어 쓴 월 블로그 발행"] = df["키워드"], "", "", None
+    if col not in df.columns:
+        return df
+    jobs = {}
+    for i, kw in df["키워드"].head(limit).items():
+        s = space_form(kw, words)
+        if s:
+            jobs[i] = s
+
+    def work(s: str):
+        try:
+            total = api.blog_total(s)
+            if not recent:
+                return total
+            n, _ = api.blog_recent_count(s)
+            return min(n, total)
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        got = dict(zip(jobs, ex.map(work, jobs.values())))
+    for i, s in jobs.items():
+        n, cur = got[i], df.at[i, col]
+        if n is None or cur is None or pd.isna(cur):
+            continue
+        df.at[i, "띄어 쓴 형태"], df.at[i, "띄어 쓴 월 블로그 발행"] = s, int(n)
+        if n < cur * SPACING_GAP:
+            df.at[i, "띄어쓰기"], df.at[i, "추천 표기"] = "␣ 띄어 쓰기 추천", s
+        elif cur < n * SPACING_GAP:
+            df.at[i, "띄어쓰기"] = "붙여 쓰기 추천"
+        else:
+            df.at[i, "띄어쓰기"] = "비슷함"
+    return df

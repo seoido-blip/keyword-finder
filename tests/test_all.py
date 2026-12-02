@@ -373,6 +373,31 @@ def test_similar_mines_product_names():
     assert set(info["mined"]) >= {"맥허그미", "맥멀잇오버", "맥셀아웃"}
 
 
+def test_spacing_check():
+    """'맥허그미'보다 '맥 허그미'로 쓴 블로그 글이 적으면 '맥 허그미'를 추천 표기로 보여 준다."""
+    w = analyzer.spacing_words("맥 립스틱", ["맥", "립스틱"])
+    assert analyzer.space_form("맥허그미", w) == "맥 허그미"
+    assert analyzer.space_form("단체티제작", w) == "단체티 제작"
+    assert analyzer.space_form("해운대파스타맛집", w) == "해운대 파스타 맛집"
+    assert analyzer.space_form("반티", w) == ""  # 나눌 곳이 없음
+
+    class Api:
+        recent = {"맥 허그미": 50, "맥 셀아웃": 300, "맥 멀잇오버": 95}
+
+        def blog_total(self, q):
+            return 10000
+
+        def blog_recent_count(self, q):
+            return self.recent[q], False
+    df = pd.DataFrame({"키워드": ["맥허그미", "맥셀아웃", "맥멀잇오버", "반티"], "월 블로그 발행": [200, 100, 100, 40]})
+    out = analyzer.check_spacing(Api(), df, w).set_index("키워드")
+    assert out.loc["맥허그미", "추천 표기"] == "맥 허그미" and out.loc["맥허그미", "띄어쓰기"].endswith("띄어 쓰기 추천")
+    assert out.loc["맥허그미", "띄어 쓴 월 블로그 발행"] == 50
+    assert out.loc["맥셀아웃", "추천 표기"] == "맥셀아웃" and out.loc["맥셀아웃", "띄어쓰기"] == "붙여 쓰기 추천"
+    assert out.loc["맥멀잇오버", "띄어쓰기"] == "비슷함"
+    assert out.loc["반티", "띄어쓰기"] == "" and out.loc["반티", "추천 표기"] == "반티"
+
+
 def test_classify_query():
     """검색어 종류: 업장·숙소 이름 / 지역·명소 + 업종 / 상품·주제"""
     titles = {"스미스씨네농장": ["스미스씨네농장"], "보다스테이": ["보다스테이 광안리점", "보다스테이 해운대점"],

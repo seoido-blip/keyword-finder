@@ -334,10 +334,68 @@ def test_similar_keywords():
     assert {"단체티제작", "반티제작", "단체복"} <= set(got.index), set(got.index)  # 함께 언급 40%·10%·8%
     assert "단체여행" not in got.index  # 함께 언급 0.5% → 관련 없음
     assert "현수막제작" in got.index and "뒷말 같음(제작)" in got.loc["현수막제작", "비슷한 근거"]  # 같은 틀 + 연관 반복
-    assert "티셔츠제작" not in got.index  # 2단계 연관에만 나오고 함께 언급 2%뿐 → 근거 부족
+    # 티셔츠제작: 함께 언급 2%뿐이지만, 함께 언급 많은 키워드(단체티제작)의 연관에 다시 나오고 뒷말(제작)도 같음 → 포함
+    assert "티셔츠제작" in got.index and "연관 반복" in got.loc["티셔츠제작", "비슷한 근거"]
     assert "작은검색" not in got.index  # 검색량 기준 미만
     assert "함께 언급 40%" in got.loc["단체티제작", "비슷한 근거"] and got.loc["단체티제작", "함께 언급(%)"] == 40.0
     assert list(df["추천점수"]) == sorted(df["추천점수"], reverse=True)  # 검색량 많고 글 적은 순(추천점수)
+
+
+def test_classify_query():
+    """검색어 종류: 업장·숙소 이름 / 지역·명소 + 업종 / 상품·주제"""
+    titles = {"스미스씨네농장": ["스미스씨네농장"], "보다스테이": ["보다스테이 광안리점", "보다스테이 해운대점"],
+              "광안리 숙소": ["광안리숙소 바다뷰", "광안리 호텔"], "맥 립스틱": [],
+              "단체복 제작": ["단체복제작소", "부산유니폼", "반티몰"]}
+
+    class S:
+        def get(self, url, params=None, headers=None, timeout=None):
+            if "local" in url:
+                return R({"items": [{"title": t} for t in titles.get(params["query"], [])]})
+            return R({"total": 0, "items": []})
+    api = OpenApiClient("i", "c", session=S())
+    want = {"스미스씨네농장": "place", "보다스테이": "place", "부산 해운대 스미스씨네농장": "place",
+            "광안리 숙소": "region", "부산 광안리 맛집": "region", "대구 동구 맛집": "region", "팔공산 맛집": "region",
+            "맥 립스틱": "keyword", "단체복 제작": "keyword"}
+    for q, k in want.items():
+        assert analyzer.classify_query(api, q) == k, (q, analyzer.classify_query(api, q))
+    assert analyzer.split_suffix("해운대오션뷰맛집") == ("해운대", "오션뷰맛집")
+    titles["단체복 제작"] = ["단체복제작소"]  # 결과가 하나뿐이고 '소'만 붙은 이름이면 업장으로 보지 않는다
+    assert analyzer.classify_query(api, "단체복 제작") == "keyword"
+
+
+def test_region_by_distance():
+    """'광안리 맛집' 처럼 명소로 검색하면 지도 거리로 주변 동네를 고른다 (구가 달라도 가까우면 포함)."""
+    vol = {"광안리맛집": (3000, 20000), "부산수영구맛집": (500, 3000), "수영구맛집": (800, 5000), "수영맛집": (300, 2000),
+           "민락맛집": (400, 3000), "센텀맛집": (2000, 15000), "서면맛집": (9000, 50000)}
+    for g in ["중구", "서구", "동구", "영도구", "부산진구", "동래구", "남구", "북구", "해운대구", "사하구", "금정구",
+              "강서구", "연제구", "사상구", "기장군"]:
+        vol[f"부산{g}맛집"] = (300, 1000)
+    rel = {"광안리맛집": ["광안리맛집", "민락맛집", "센텀맛집", "서면맛집"], "부산수영구맛집": ["부산수영구맛집", "민락맛집"]}
+    spots = {"광안리": (35.153, 129.118), "민락": (35.155, 129.130), "센텀": (35.169, 129.131), "서면": (35.157, 129.059)}
+
+    def blog_total(q):
+        if q == "광안리":
+            return 100000
+        if q.endswith("광안리"):
+            return {"부산 광안리": 60000, "부산 수영구 광안리": 30000}.get(q, 100)
+        return 3000
+    fake = FakeNaver(vol, rel, blog_total=blog_total)
+
+    class S(FakeNaver):
+        def get(self, url, params=None, headers=None, timeout=None):
+            if "local" in url:
+                for name, (lat, lon) in spots.items():
+                    if params["query"].endswith(name):
+                        return R({"items": [{"title": name, "mapx": str(int(lon * 1e7)), "mapy": str(int(lat * 1e7))}]})
+                return R({"items": []})
+            return fake.get(url, params, headers, timeout)
+    s = S(vol, rel, blog_total=blog_total)
+    out = analyzer.discover_region(SearchAdClient("k", "s", "1", session=s), OpenApiClient("i", "c", session=s),
+                                   "광안리 맛집", count_recent=False)
+    assert out["region"]["gu"] == "수영구" and out["by_distance"]
+    hoods = set(out["df"].loc[out["df"]["구분"] == "동네·명소", "지역"])
+    assert {"민락", "센텀"} <= hoods, hoods  # 센텀은 해운대구지만 광안리에서 2km 남짓
+    assert "서면" not in hoods and "서면" in out["rejected"]  # 5km 넘게 떨어짐
 
 
 def test_recent_count_same_as_before():

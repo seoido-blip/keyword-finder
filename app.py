@@ -21,8 +21,8 @@ import storage as _st
 for _m in (_na, _cf, _rg, _an, _st):
     importlib.reload(_m)
 
-from analyzer import (discover, discover_place, discover_region, discover_similar, is_place_name, keyword_detail,
-                      looks_like_place, sat_level)
+from analyzer import (classify_query, discover, discover_place, discover_region, discover_similar, keyword_detail,
+                      sat_level)
 from region import parse_region, region_label
 from config import load_env, save_env
 from naver_api import OpenApiClient, SearchAdClient
@@ -382,7 +382,7 @@ def place_opts(k: str, menus: tuple) -> tuple:
     return (k, min_volume, max_keywords, count_recent, menus, _an.PLACE_VERSION)
 
 
-def start_jobs(kw: str, is_place: bool) -> dict:
+def start_jobs(kw: str, qkind: str) -> dict:
     """
     검색 한 번에 필요한 탭 분석(황금·비슷한·지역·업장)을 동시에 시작한다.
     예전에는 탭이 하나 끝나야 다음 탭을 시작해서 기다리는 시간이 모두 더해졌다.
@@ -398,13 +398,12 @@ def start_jobs(kw: str, is_place: bool) -> dict:
 
     if auto_disc:
         go("disc", disc_opts(kw), lambda: discover(*clients(), kw, deep, match, min_volume, max_keywords, count_recent))
-    if not is_place:
-        go("similar", sim_opts(kw), lambda: discover_similar(*clients(), kw, min_volume, max_keywords, count_recent))
+    go("similar", sim_opts(kw), lambda: discover_similar(*clients(), kw, min_volume, max_keywords, count_recent))
     reg = parse_region(kw)
-    if auto_reg and not is_place and not (reg and not reg["category"]):
+    if auto_reg and qkind == "region" and not (reg and not reg["category"]):
         go("region", reg_opts(kw), lambda: discover_region(*clients(), kw, min(min_volume, 50), max_hoods,
                                                            count_recent))
-    if is_place:
+    if qkind == "place":
         menus = menus_of(st.session_state.get("place_menus", ""))
         go("place", place_opts(kw, menus), lambda: discover_place(*clients(), kw, min(min_volume, 30), max_keywords,
                                                                    count_recent, menus=list(menus)))
@@ -438,9 +437,11 @@ if submitted:
     ad = SearchAdClient(ad_key, ad_secret, ad_cid)
     api = OpenApiClient(cid, csec, provider)
     kw = query.strip()
-    # '부산 해운대 스미스씨네농장' 또는 지역 없이 '스미스씨네농장'만 넣어도 업장으로 알아본다
-    is_place = looks_like_place(kw) or (parse_region(kw) is None and is_place_name(api, kw))
-    st.session_state["jobs"] = start_jobs(kw, is_place)  # 탭별 분석을 기본 정보와 동시에 시작
+    # 검색어 종류: 업장·숙소 이름 / 지역·명소+업종 / 상품·주제 → 맞는 탭 분석을 기본 정보와 동시에 시작
+    qkind = classify_query(api, kw)
+    is_place = qkind == "place"
+    st.session_state["qkind"] = qkind
+    st.session_state["jobs"] = start_jobs(kw, qkind)
     try:
         with st.spinner(f"‘{query.strip()}’ 분석 중… (10~30초)"):
             detail = cached("detail", (query.strip(),), lambda: remembered(keyword_detail(ad, api, query.strip()), _st.rows_from_detail))
@@ -454,13 +455,13 @@ if submitted:
     st.session_state["reg_out"] = None
     st.session_state["reg_opts"] = None
     st.session_state["is_place"] = is_place
-    st.session_state["run_reg"] = auto_reg and not is_place  # 업장 이름이면 지역 키워드 대신 업장 키워드
+    st.session_state["run_reg"] = auto_reg and qkind == "region"  # 지역·명소 + 업종일 때만
     st.session_state["place_out"] = None
     st.session_state["place_opts"] = None
     st.session_state["run_place"] = is_place
     st.session_state["sim_out"] = None
     st.session_state["sim_opts"] = None
-    st.session_state["run_sim"] = not is_place  # 업장 이름이 아니면 비슷한 키워드도 자동으로 찾는다
+    st.session_state["run_sim"] = True  # 연관 키워드는 언제나 함께 찾는다
 
 detail = st.session_state.get("detail")
 if not detail:
@@ -706,7 +707,7 @@ with tab4:
     reg = parse_region(detail["keyword"])
     if reg and not reg["category"]:
         st.info("지역 뒤에 업종을 붙여 검색해 주세요. 예) ‘대구 동구 맛집’, ‘수성구 카페’, ‘팔공산 맛집’")
-    elif looks_like_place(detail["keyword"]) or st.session_state.get("is_place"):
+    elif st.session_state.get("qkind") == "place":
         st.info(f"‘{reg['category'] if reg else detail['keyword']}’은(는) 업종이 아니라 **업장 이름**으로 보여요. "
                 "옆의 **🏪 업장 키워드** 탭에서 이 업장에 맞는 키워드를 확인하세요.")
     else:
@@ -763,10 +764,15 @@ with tab4:
                     st.markdown(rec_cards(hoods.head(12).to_dict("records"), name_col="지역", rank_label="동네"),
                                 unsafe_allow_html=True)
 
+                if out.get("by_distance"):
+                    st.caption(f"📏 ‘{reg.get('anchor')}’ 위치(네이버 지도)에서 {_an.NEARBY_RADIUS_M // 1000}km 안에 있는 "
+                               "동네·명소만 넣었어요. 구가 달라도 가까우면 포함합니다.")
                 if out.get("rejected"):
-                    st.caption(f"🚫 다른 지역으로 판단해 뺀 곳: {', '.join(out['rejected'][:20])}")
+                    why = (f"{_an.NEARBY_RADIUS_M // 1000}km 넘게 떨어졌거나 위치를 못 찾아" if out.get("by_distance")
+                           else "다른 지역으로 판단해")
+                    st.caption(f"🚫 {why} 뺀 곳: {', '.join(out['rejected'][:20])}")
                 if out.get("metrics"):
-                    with st.expander("🔬 동네 판정 상세 (블로그 함께 언급 수)"):
+                    with st.expander("🔬 동네 판정 상세 (" + ("지도 거리" if out.get("by_distance") else "블로그 함께 언급 수") + ")"):
                         st.table(pd.DataFrame(out["metrics"]))
 
                 comp = rdf[rdf["구분"] != "동네·명소"].copy()

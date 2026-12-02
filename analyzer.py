@@ -539,6 +539,35 @@ def verify_neighborhoods(api: OpenApiClient, r: dict, cands: list[tuple[str, str
     return keep, rejected
 
 
+def split_suffix(text: str) -> tuple[str, str]:
+    """'광안리맛집' → ('광안리', '맛집'), '해운대오션뷰맛집' → ('해운대', '오션뷰맛집'). 업종 단어로 끝나지 않으면 ('', '')"""
+    t = _norm(text)
+    ends = [w for w in set(TOPIC_VOCAB) | {"숙소", "맛집", "카페", "가볼만한곳"}
+            if len(w) >= 2 and t.endswith(w) and len(t) - len(w) >= 2]
+    if not ends:
+        return "", ""
+    w = min(ends, key=len)  # 가장 짧은 업종 단어부터 떼고('맛집'), 앞부분에 붙은 특징('오션뷰')은 한 번 더 뗀다
+    head = t[: -len(w)]
+    h2, c2 = split_suffix(head)
+    return (h2, c2 + w) if h2 else (head, w)
+
+
+def verify_by_distance(api: OpenApiClient, sido: str, center: tuple[float, float], cands: list[tuple[str, str]],
+                       radius: int) -> tuple[list[tuple[str, str]], list[str]]:
+    """동네·명소 후보의 지도 위치를 찾아 center 에서 radius(m) 안인 것만 남긴다."""
+    names = [h[0] for h in cands]
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        spots = list(ex.map(lambda n: locate_place(api, sido, n), names))
+    keep, rejected, metrics = [], [], []
+    for h, pos in zip(cands, spots):
+        d = _dist_m(center, pos) if pos else None
+        ok = d is not None and d <= radius
+        (keep if ok else rejected).append(h if ok else h[0])
+        metrics.append({"동네": h[0], "거리": "-" if d is None else f"{d / 1000:.1f}km", "판정": "✅ 포함" if ok else "🚫 제외"})
+    verify_by_distance.last_metrics = metrics
+    return keep, rejected
+
+
 def infer_region(api: OpenApiClient, place: str, category: str) -> dict | None:
     """
     행정구역 이름이 없는 명소·동네(팔공산, 성수동 …)가 어느 시·도/구·군인지
@@ -585,6 +614,13 @@ def discover_region(
     rows: dict[str, dict] = {}
     r = parse_region(query)
     related: list[dict] = []
+    if r and not r["gu"] and r["category"] and not _only_category_words(r["category"]):
+        # '부산 광안리 맛집': 시·도 뒤가 '명소 + 업종' → 명소(광안리)로 구를 추정
+        anchor, cat = split_suffix(r["category"])
+        if anchor and cat:
+            guess = infer_region(api, anchor, cat)
+            r = guess if guess and guess["sido"] == r["sido"] else {"sido": r["sido"], "gu": None, "category": cat,
+                                                                    "anchor": anchor}
     if r is None:
         # 행정구역 이름이 없으면(팔공산 맛집) 명소 이름으로 지역을 추정
         related = _lookup(ad, [query], rows)
@@ -608,14 +644,27 @@ def discover_region(
         known = {h[0] for h in hoods}
         hoods += [h for h in extract_neighborhoods(r, [x["키워드"] for x in more]) if h[0] not in known]
 
-    if r.get("anchor"):  # 검색한 명소 자체는 동네 목록에서 뺀다
-        hoods = [h for h in hoods if _norm(h[0]) != _norm(r["anchor"])]
+    center = None
+    if r.get("anchor"):
+        # '광안리 맛집'처럼 명소로 검색했으면 그 명소 연관 키워드에서도 주변 동네를 찾는다
+        more = _lookup(ad, [f"{r['anchor']}{r['category']}"], rows)
+        known = {h[0] for h in hoods}
+        hoods += [h for h in extract_neighborhoods(r, [x["키워드"] for x in more]) if h[0] not in known]
+        hoods = [h for h in hoods if _norm(h[0]) != _norm(r["anchor"])]  # 검색한 명소 자체는 뺀다
+        try:
+            center = locate_place(api, r["sido"], r["anchor"])
+        except Exception:
+            center = None
 
-    # 1-2) 동네가 정말 내 지역 것인지 블로그 '함께 언급' 횟수로 확인
     cand = sorted({h[0]: h for h in hoods}.values(),
                   key=lambda h: rows.get(_norm(h[1]), {}).get("월간 검색량", 0), reverse=True)
     cand = [h for h in cand if rows.get(_norm(h[1]), {}).get("월간 검색량", 0) >= min_volume][:max_neighborhoods + 10]
-    hoods, rejected = verify_neighborhoods(api, r, cand, progress)
+    if center:
+        # 1-2) 명소 검색: 지도 위치로 명소에서 가까운 동네만 (구가 달라도 가까우면 포함)
+        hoods, rejected = verify_by_distance(api, r["sido"], center, cand, NEARBY_RADIUS_M)
+    else:
+        # 1-2) 구·군 검색: 동네가 정말 내 지역 것인지 블로그 '함께 언급' 횟수로 확인 (대구 동구 실측으로 맞춘 기준)
+        hoods, rejected = verify_neighborhoods(api, r, cand, progress)
 
     # 2) 같은 시·도의 다른 구·군 (형태별 검색량 중 가장 큰 것을 대표로)
     sibs = sibling_keywords(r)
@@ -647,8 +696,9 @@ def discover_region(
     df = enrich_with_documents(api, df, count_recent, True, progress=progress)
     df = df[df["오류"].isna()].copy()
     df["추천점수"] = [recommend_score(v, s, count_recent) for v, s in zip(df["월간 검색량"], df["포화지수(%)"])]
+    metrics = getattr(verify_by_distance if center else verify_neighborhoods, "last_metrics", [])
     return {"region": r, "df": df.sort_values("추천점수", ascending=False).reset_index(drop=True),
-            "rejected": rejected, "metrics": getattr(verify_neighborhoods, "last_metrics", [])}
+            "rejected": rejected, "metrics": metrics, "by_distance": bool(center)}
 
 
 # ---------------------------------------------------------------------------
@@ -757,15 +807,58 @@ def find_place(api: OpenApiClient, query: str, name: str) -> dict | None:
     return None
 
 
-def is_place_name(api: OpenApiClient, query: str) -> bool:
-    """'스미스씨네농장'처럼 지역 없이 업장 이름만 넣었는지: 지역 검색 결과에 이름이 똑같은 업장이 있으면 True"""
+def _place_match(api: OpenApiClient, query: str) -> str:
+    """지역 검색 결과 업장 이름이 검색어와 같으면 'exact', 검색어로 시작하면('보다스테이 광안리점') 'prefix', 아니면 ''"""
     q = _norm(query)
     if len(q) < 2 or _only_category_words(q):
-        return False
+        return ""
     try:
-        return any(_norm(_clean(it.get("title"))) == q for it in api.local_search(query))
+        items = api.local_search(query)
     except Exception:
-        return False
+        return ""
+    titles = [_norm(_clean(it.get("title"))) for it in items]
+    if q in titles:
+        return "exact"
+    # '보다스테이 광안리점·해운대점'처럼 결과 대부분이 검색어로 시작해야 업장 이름으로 본다
+    # ('단체복 제작'은 '단체복제작소' 하나만 그렇고 나머지는 다른 가게 → 업장 이름 아님)
+    starts = sum(t.startswith(q) for t in titles)
+    if len(q) >= 3 and starts and starts * 2 > len(titles) and not (len(titles) == 1 and len(titles[0]) - len(q) <= 1):
+        return "prefix"
+    return ""
+
+
+def is_place_name(api: OpenApiClient, query: str) -> bool:
+    """'스미스씨네농장', '보다스테이'처럼 업장·숙소 이름이면 True (지역 검색에 그 이름의 업장이 있음)"""
+    return bool(_place_match(api, query))
+
+
+# 이 단어로 끝나면 '명소 + 업종' 검색으로 본다 (광안리 맛집, 해운대 숙소)
+CATEGORY_WORDS = (set(CATEGORY_SYNONYMS) | {w for ws in CATEGORY_SYNONYMS.values() for w in ws}
+                  | {"호텔", "모텔", "게스트하우스", "리조트", "레스토랑", "식당", "술집", "놀거리", "데이트"})
+
+
+def classify_query(api: OpenApiClient, query: str) -> str:
+    """
+    검색어 종류를 정한다 → 어떤 탭 분석을 자동으로 돌릴지.
+      'place'   업장·숙소 이름 (스미스씨네농장, 보다스테이, 부산 해운대 스미스씨네농장) → 업장 키워드(지도 좌표 기준 주변)
+      'region'  지역·명소 + 업종 (대구 동구 맛집, 광안리 숙소, 부산 광안리 맛집) → 지역 키워드(주변 동네)
+      'keyword' 그 밖의 상품·주제 (맥 립스틱, 단체복 제작) → 연관 키워드 위주
+    """
+    r = parse_region(query)
+    rest = r["category"] if r else _norm(query)
+    if r and not rest:
+        return "region"
+    if _only_category_words(rest):
+        return "region" if r else "keyword"
+    m = _place_match(api, query) or (_place_match(api, rest) if r else "")
+    if m == "exact":
+        return "place"
+    head, tail = split_suffix(rest)
+    if head and any(tail.endswith(w) for w in CATEGORY_WORDS):
+        return "region"  # 명소 + 업종 (광안리 맛집)
+    if m or r:
+        return "place"  # 업장 이름으로 시작하는 업장이 있거나, 지역 뒤에 알 수 없는 이름이 붙음
+    return "keyword"
 
 
 def place_docs(api: OpenApiClient, name: str) -> list[str]:
@@ -1167,7 +1260,7 @@ def discover_place(
 # 비슷한 키워드: '단체복 제작' → 단체티 제작·반티 제작 / '맥 립스틱' → 맥 화장품·맥 틴트
 # ---------------------------------------------------------------------------
 
-SIMILAR_VERSION = 2  # 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
+SIMILAR_VERSION = 3  # 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
 SIMILAR_MIN_CO = 0.03  # 검색어 블로그 글 중 3% 이상이 후보 키워드도 함께 언급하면 연관 키워드로 본다
 SIMILAR_POOL = 150     # 함께 언급을 확인할 후보 수 (연관 키워드 중 검색량 많은 순)
 
@@ -1237,6 +1330,26 @@ def discover_similar(
 
     with ThreadPoolExecutor(max_workers=12) as ex:
         cos = dict(zip(cands, ex.map(co, cands)))
+
+    # 3단계: 함께 언급이 많은 연관 키워드 5개로 한 번 더 넓혀서, 새로 나온 키워드도 확인한다
+    strong = sorted((k for k in cands if cos[k] >= SIMILAR_MIN_CO),
+                    key=lambda k: cos[k] * math.log10(max(rows[k]["월간 검색량"], 10)), reverse=True)[:5]
+    if strong:
+        fresh = []
+        for r in ad.keyword_tool([rows[k]["키워드"] for k in strong]):
+            k = _norm(r["키워드"])
+            if k in rows:
+                seen[k] = seen.get(k, 0) + 1
+            else:
+                rows[k] = r
+                seen[k] = 1
+                fresh.append(k)
+        fresh = sorted((k for k in fresh if k != q and rows[k]["월간 검색량"] >= min_volume),
+                       key=lambda k: rows[k]["월간 검색량"], reverse=True)[:SIMILAR_POOL // 2]
+        with ThreadPoolExecutor(max_workers=12) as ex:
+            cos.update(zip(fresh, ex.map(co, fresh)))
+        cands += fresh
+        info["collected"], info["checked"] = len(rows), len(cands)
 
     keep = []
     for k in cands:

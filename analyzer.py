@@ -988,7 +988,7 @@ def find_similar_places(api: OpenApiClient, name: str, sido: str, gu: str | None
     return out
 
 
-PLACE_VERSION = 6  # 업장 키워드 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
+PLACE_VERSION = 7  # 업장 키워드 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
 
 
 
@@ -1263,7 +1263,7 @@ def discover_place(
 # 비슷한 키워드: '단체복 제작' → 단체티 제작·반티 제작 / '맥 립스틱' → 맥 화장품·맥 틴트
 # ---------------------------------------------------------------------------
 
-SIMILAR_VERSION = 6  # 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
+SIMILAR_VERSION = 7  # 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
 SIMILAR_MIN_CO = 0.05  # 두 키워드 중 글이 적은 쪽 블로그 글의 5% 이상이 둘을 함께 쓰면 연관 키워드로 본다
 SIMILAR_POOL = 150     # 함께 언급을 확인할 후보 수 (연관 키워드 중 검색량 많은 순)
 # 검색광고 API 에 이 말을 붙여 한 번 더 물어보면 제품·종류 이름(맥립스틱추천 → 맥칠리·맥루비우 …)이 많이 나온다
@@ -1446,10 +1446,10 @@ def discover_similar(
 # 띄어쓰기 비교: '맥허그미' 와 '맥 허그미' 중 블로그 글이 적은(경쟁이 덜한) 쪽을 알려 준다
 # 네이버 광고 검색량은 띄어쓰기를 구분하지 않으므로 같고, 블로그 글 수만 달라진다.
 # ---------------------------------------------------------------------------
-SPACING_VERSION = 2   # 띄어쓰기 비교 방식이 바뀌면 올린다 (6시간 저장 결과를 새로 계산하게 함)
+SPACING_VERSION = 3   # 띄어쓰기 비교 방식이 바뀌면 올린다 (6시간 저장 결과를 새로 계산하게 함)
 SPACING_GAP = 0.8     # 한쪽 글이 다른 쪽의 80% 미만이면 그쪽이 낫다고 본다 (그 사이는 '비슷함')
-SPACING_LIMIT = 30    # 추천 순 상위 몇 개까지 띄어 쓴 형태를 확인할지 (API 호출 절약)
-SPACING_FORMS = 4     # 키워드 하나에 비교해 볼 띄어쓰기 형태 수
+SPACING_LIMIT = 20    # 추천 순 상위 몇 개까지 띄어 쓴 형태를 확인할지 (API 호출 절약)
+SPACING_FORMS = 3     # 키워드 하나에 비교해 볼 띄어쓰기 형태 수
 
 
 def space_form(keyword: str, words) -> str:
@@ -1511,18 +1511,17 @@ def space_forms(keyword: str, words, limit: int = SPACING_FORMS) -> list[str]:
 def check_spacing(api: OpenApiClient, df: pd.DataFrame, words, limit: int = SPACING_LIMIT,
                   workers: int = 12) -> pd.DataFrame:
     """
-    상위 키워드마다 띄어 쓴 여러 형태('부산 해운대 암소갈비', '부산 해운대 암소 갈비' …)의 블로그 글 수를 조회해
-    가장 적은 형태를 붙여 쓴 형태와 비교한다.
-      1) 형태마다 블로그 누적 글 수(1번 호출)로 가장 적은 형태를 고르고
-      2) 그 형태만 최근 30일 글 수를 센다 (호출 절약)
-    붙인 칸: '띄어 쓴 형태', '띄어 쓴 월 블로그 발행', '띄어쓰기'(띄어 쓰기 추천/붙여 쓰기 추천/비슷함), '추천 표기'
+    상위 키워드마다 띄어 쓴 여러 형태('부산 해운대 암소갈비', '부산 해운대 암소 갈비' …)의 최근 30일 블로그 글을
+    직접 세어, 가장 적은 형태가 붙여 쓴 형태보다 20% 넘게 적으면 **키워드를 띄어 쓴 형태로 바꾸고**
+    발행량·포화지수·추천점수도 그 형태 기준으로 다시 계산한다. ('대구맛집' → '대구 맛집')
+    붙인 칸: '띄어쓰기'('␣ 띄어 쓰기 추천' 또는 ''), '붙여 쓴 형태', '붙여 쓴 월 블로그 발행'
     """
     if df is None or df.empty or "키워드" not in df.columns:
         return df
     df = df.copy()
     recent = "월 블로그 발행" in df.columns and df["월 블로그 발행"].notna().any()
     col = "월 블로그 발행" if recent else "블로그 누적 발행량"
-    df["추천 표기"], df["띄어쓰기"], df["띄어 쓴 형태"], df["띄어 쓴 월 블로그 발행"] = df["키워드"], "", "", None
+    df["띄어쓰기"], df["붙여 쓴 형태"], df["붙여 쓴 월 블로그 발행"] = "", "", None
     if col not in df.columns:
         return df
     jobs = {}
@@ -1531,41 +1530,46 @@ def check_spacing(api: OpenApiClient, df: pd.DataFrame, words, limit: int = SPAC
         if fs:
             jobs[i] = fs
 
-    def total(s: str):
+    def month(s: str):
         try:
-            return api.blog_total(s)
+            total = api.blog_total(s)
+            if not recent:
+                return total
+            n, _ = api.blog_recent_count(s)
+            return min(n, total)
         except Exception:
             return None
 
+    # 누적 글 수는 띄어쓰기와 상관없이 같게 나오는 경우가 많아서, 형태마다 최근 30일 글을 직접 센다
     forms = sorted({f for fs in jobs.values() for f in fs})
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        totals = dict(zip(forms, ex.map(total, forms)))
-    best = {}
+        counts = dict(zip(forms, ex.map(month, forms)))
+    changed = False
     for i, fs in jobs.items():
-        ok = [f for f in fs if totals.get(f) is not None]
-        if ok:
-            best[i] = min(ok, key=lambda f: (totals[f], fs.index(f)))
-
-    def month(s: str):
-        if not recent:
-            return totals[s]
-        try:
-            n, _ = api.blog_recent_count(s)
-            return min(n, totals[s])
-        except Exception:
-            return None
-
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        got = dict(zip(best, ex.map(month, best.values())))
-    for i, s in best.items():
-        n, cur = got[i], df.at[i, col]
-        if n is None or cur is None or pd.isna(cur):
+        ok = [f for f in fs if counts.get(f) is not None]
+        cur = df.at[i, col]
+        if not ok or cur is None or pd.isna(cur):
             continue
-        df.at[i, "띄어 쓴 형태"], df.at[i, "띄어 쓴 월 블로그 발행"] = s, int(n)
-        if n < cur * SPACING_GAP:
-            df.at[i, "띄어쓰기"], df.at[i, "추천 표기"] = "␣ 띄어 쓰기 추천", s
-        elif cur < n * SPACING_GAP:
-            df.at[i, "띄어쓰기"] = "붙여 쓰기 추천"
-        else:
-            df.at[i, "띄어쓰기"] = "비슷함"
+        best = min(ok, key=lambda f: (counts[f], fs.index(f)))
+        n = int(counts[best])
+        if n >= cur * SPACING_GAP:
+            continue  # 띄어 써도 별 차이 없음 → 붙여 쓴 그대로 둔다
+        df.at[i, "붙여 쓴 형태"], df.at[i, "붙여 쓴 월 블로그 발행"] = df.at[i, "키워드"], int(cur)
+        df.at[i, "키워드"], df.at[i, "띄어쓰기"] = best, "␣ 띄어 쓰기 추천"
+        df.at[i, col] = n
+        changed = True
+        if recent and "월간 검색량" in df.columns:  # 띄어 쓴 형태 기준으로 포화지수·추천점수 다시 계산
+            vol = max(df.at[i, "월간 검색량"], 1)
+            cafe = df.at[i, "월 카페 발행"] if "월 카페 발행" in df.columns and not pd.isna(df.at[i, "월 카페 발행"]) else 0
+            df.at[i, "월 전체 발행"] = int(n + cafe)
+            df.at[i, "블로그 포화(%)"] = round(n / vol * 100, 2)
+            sat = round((n + cafe) / vol * 100, 2)
+            df.at[i, "전체 포화(%)"] = df.at[i, "포화지수(%)"] = sat
+            lv = sat_level(sat)[0]
+            df.at[i, "경쟁도"] = df.at[i, "등급"] = f"{SAT_EMOJI[lv]} {lv}"
+            if "추천점수" in df.columns:
+                df.at[i, "추천점수"] = recommend_score(df.at[i, "월간 검색량"], sat, True)
+            df.at[i, "추정"] = False
+    if changed and "추천점수" in df.columns:
+        df = df.sort_values("추천점수", ascending=False, kind="stable").reset_index(drop=True)
     return df

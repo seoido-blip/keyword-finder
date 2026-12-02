@@ -145,19 +145,12 @@ def rec_cards(records: list[dict], name_col: str = "키워드", rank_label: str 
     for i, rd in enumerate(records, 1):
         lv, color = sat_level(rd.get("전체 포화(%)", rd.get("포화지수(%)", 0)))
         spaced = str(rd.get("띄어쓰기") or "").startswith("␣")
-        title = rd.get("추천 표기") or rd[name_col] if name_col == "키워드" else rd[name_col]
+        title = rd[name_col]
         sub = (f'<div class="rk" style="margin:-6px 0 8px">{escape(rd["키워드"])}</div>'
                if name_col != "키워드" else "")
-        judge = str(rd.get("띄어쓰기") or "")
-        sp_n = rd.get("띄어 쓴 월 블로그 발행")
-        if judge and name_col == "키워드" and sp_n is not None and not pd.isna(sp_n):
-            # 붙여 쓴 형태와 띄어 쓴 형태의 월 블로그 글 수를 항상 같이 보여 준다 (검색량은 둘이 같음)
-            other = rd["키워드"] if spaced else rd.get("띄어 쓴 형태", "")
-            color = "#1c7ed6" if spaced else "#868e96"
-            label = "␣ 띄어 쓰기 추천" if spaced else judge
-            sub += (f'<div class="rk" style="margin:-6px 0 8px;color:{color}">{escape(label)} · '
-                    f'붙여 쓰면 블로그 {fmt(rd["월 블로그 발행"])} / 띄어 쓰면 {fmt(sp_n)}'
-                    f'{"" if spaced else " (" + escape(str(other)) + ")"}</div>')
+        if spaced and name_col == "키워드":  # '대구맛집' 보다 '대구 맛집' 으로 쓰는 게 블로그 글이 적다
+            sub += (f'<div class="rk" style="margin:-6px 0 8px;color:#1c7ed6">␣ 띄어 쓰기 추천 · 붙여 쓴 '
+                    f'‘{escape(str(rd.get("붙여 쓴 형태", "")))}’는 월 블로그 {fmt(rd["붙여 쓴 월 블로그 발행"])}</div>')
         est = "*" if rd.get("추정") else ""
         tag = ('<span class="tg">🔁 비슷한 표현</span>' if rd.get("출처") == "비슷한 표현" else "")
         html += (
@@ -192,12 +185,11 @@ MONTH_CFG = {
     "블로그 포화(%)": st.column_config.NumberColumn(format="%.2f%%"),
     "카페 포화(%)": st.column_config.NumberColumn(format="%.2f%%"),
     "전체 포화(%)": st.column_config.NumberColumn(format="%.2f%%"),
-    "추천 표기": st.column_config.TextColumn("추천 표기", help="블로그 글이 더 적은 쪽(띄어 쓴 형태 / 붙여 쓴 형태)"),
-    "띄어쓰기": st.column_config.TextColumn("띄어쓰기", help="검색량은 같고, 띄어 쓴 형태의 블로그 글이 20% 넘게 적으면 '띄어 쓰기 추천'"),
-    "띄어 쓴 월 블로그 발행": st.column_config.NumberColumn("띄어 쓴 형태 월 블로그 발행", format="%d"),
+    "띄어쓰기": st.column_config.TextColumn("띄어쓰기", help="검색량은 같고, 띄어 쓴 형태의 블로그 글이 20% 넘게 적으면 키워드를 띄어 쓴 형태로 바꿔 보여 줍니다"),
+    "붙여 쓴 월 블로그 발행": st.column_config.NumberColumn("붙여 쓴 형태 월 블로그 발행", format="%d"),
 }
 # 띄어쓰기 비교 칸 (네이버 광고 검색량은 띄어쓰기를 구분하지 않아서 같고, 블로그 글 수만 비교한다)
-SPACE_COLS = ["추천 표기", "띄어쓰기", "띄어 쓴 월 블로그 발행"]
+SPACE_COLS = ["띄어쓰기", "붙여 쓴 형태", "붙여 쓴 월 블로그 발행"]
 
 
 # ---------------------------------------------------------------- 배포 모드 / 비밀번호
@@ -605,7 +597,7 @@ with tab2:
             st.markdown("#### 🏆 추천 키워드 TOP 12")
             st.caption("모든 숫자는 **한 달 기준**입니다 · 발행량 = 최근 30일 새 글 수 · 포화지수 = 월 발행량 ÷ 월 검색량 "
                        "(낮을수록 경쟁이 적음) · * 표시 = 글이 많아 발행 속도로 추정 · "
-                       "**파란 글씨 ␣ = 띄어 써서 쓰면 블로그 글이 더 적은 키워드** (예: 맥허그미 → 맥 허그미)")
+                       "**파란 글씨 ␣ = 띄어 쓰면 블로그 글이 더 적어서 띄어 쓴 형태로 보여 준 키워드** (예: 대구맛집 → 대구 맛집)")
             st.markdown(html, unsafe_allow_html=True)
 
             s1, s2 = st.columns([4, 1])
@@ -687,7 +679,7 @@ with tab6:
                 st.markdown(f'<div class="kf-chips">{chips}</div>', unsafe_allow_html=True)
             st.markdown("#### 🏆 검색량 많고 글은 적은 연관 키워드 TOP 12")
             st.caption("추천점수 순(검색량 점수 50 + 경쟁 점수 50) · 모든 숫자는 한 달 기준 · * 표시 = 글이 많아 발행 속도로 추정 · "
-                       "**파란 글씨 ␣ = 띄어 써서 쓰면 블로그 글이 더 적은 키워드** (예: 맥허그미 → 맥 허그미)")
+                       "**파란 글씨 ␣ = 띄어 쓰면 블로그 글이 더 적어서 띄어 쓴 형태로 보여 준 키워드** (예: 대구맛집 → 대구 맛집)")
             st.markdown(rec_cards(sdf.head(12).to_dict("records")), unsafe_allow_html=True)
 
             st.markdown("#### 🔎 검색량 많은 순")

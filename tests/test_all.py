@@ -56,7 +56,8 @@ class FakeNaver:
             return R({"keywordList": [kw_row(k, *self.volumes[k]) for k in dict.fromkeys(ks)]})
         q = params["query"]
         if params.get("sort") == "date":  # 최근 글: 하루 n개씩
-            per_day = self.recent.get(q, 0)
+            # 띄어 쓴 형태가 따로 없으면 붙여 쓴 형태와 같게 본다 (실제 API 도 대개 비슷하게 나옴)
+            per_day = self.recent.get(q, self.recent.get(q.replace(" ", ""), 0))
             if per_day == 0:
                 return R({"total": 0, "items": []})
             start = params["start"]
@@ -389,30 +390,29 @@ def test_spacing_check():
 
         def blog_recent_count(self, q):
             return self.recent[q], False
-    df = pd.DataFrame({"키워드": ["맥허그미", "맥셀아웃", "맥멀잇오버", "반티"], "월 블로그 발행": [200, 100, 100, 40]})
-    out = analyzer.check_spacing(Api(), df, w).set_index("키워드")
-    assert out.loc["맥허그미", "추천 표기"] == "맥 허그미" and out.loc["맥허그미", "띄어쓰기"].endswith("띄어 쓰기 추천")
-    assert out.loc["맥허그미", "띄어 쓴 월 블로그 발행"] == 50
-    assert out.loc["맥셀아웃", "추천 표기"] == "맥셀아웃" and out.loc["맥셀아웃", "띄어쓰기"] == "붙여 쓰기 추천"
-    assert out.loc["맥멀잇오버", "띄어쓰기"] == "비슷함"
-    assert out.loc["반티", "띄어쓰기"] == "" and out.loc["반티", "추천 표기"] == "반티"
+    df = pd.DataFrame({"키워드": ["맥허그미", "맥셀아웃", "맥멀잇오버", "반티"], "월 블로그 발행": [200, 100, 100, 40],
+                       "월 카페 발행": [10, 10, 10, 10], "월간 검색량": [1000, 1000, 1000, 1000], "추천점수": [70, 69, 68, 67]})
+    out = analyzer.check_spacing(Api(), df, w)
+    r = out[out["키워드"] == "맥 허그미"].iloc[0]  # 띄어 쓴 형태로 바뀌고 숫자도 그 기준
+    assert r["띄어쓰기"].endswith("띄어 쓰기 추천") and r["붙여 쓴 형태"] == "맥허그미"
+    assert r["월 블로그 발행"] == 50 and r["붙여 쓴 월 블로그 발행"] == 200 and r["월 전체 발행"] == 60
+    assert r["추천점수"] > 70  # 경쟁이 줄어 점수가 오름
+    keep = set(out.loc[out["띄어쓰기"] == "", "키워드"])
+    assert keep == {"맥셀아웃", "맥멀잇오버", "반티"}  # 별 차이 없거나 붙여 쓰는 게 나으면 그대로
 
-    # 여러 띄어쓰기 중 글이 가장 적은 형태를 고른다: '부산 해운대 암소갈비'(1,500) < 붙여 쓴 형태(3,000)
+    # 누적 글 수가 같아도 최근 30일 글을 형태마다 세어 가장 적은 형태를 고른다
     w2 = analyzer.spacing_words("부산카페", ["부산", "카페"])
     assert "부산 해운대 암소갈비" in analyzer.space_forms("부산해운대암소갈비", w2)
 
     class Api2:
-        totals = {"부산 해운대 암소 갈비": 9000, "부산 해운대 암소갈비": 4000, "부산 해운대암소 갈비": 8000,
-                  "부산해운대 암소 갈비": 9500}
-
         def blog_total(self, q):
-            return self.totals[q]
+            return 50000
 
         def blog_recent_count(self, q):
-            return {"부산 해운대 암소갈비": 1500}.get(q, 9999), False
+            return {"부산 해운대 암소갈비": 1500}.get(q, 3100), False
     df2 = pd.DataFrame({"키워드": ["부산해운대암소갈비"], "월 블로그 발행": [3000]})
     r = analyzer.check_spacing(Api2(), df2, w2).iloc[0]
-    assert r["추천 표기"] == "부산 해운대 암소갈비" and r["띄어 쓴 월 블로그 발행"] == 1500, r.to_dict()
+    assert r["키워드"] == "부산 해운대 암소갈비" and r["월 블로그 발행"] == 1500, r.to_dict()
 
 
 def test_classify_query():

@@ -988,7 +988,7 @@ def find_similar_places(api: OpenApiClient, name: str, sido: str, gu: str | None
     return out
 
 
-PLACE_VERSION = 5  # 업장 키워드 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
+PLACE_VERSION = 6  # 업장 키워드 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
 
 
 
@@ -1263,7 +1263,7 @@ def discover_place(
 # 비슷한 키워드: '단체복 제작' → 단체티 제작·반티 제작 / '맥 립스틱' → 맥 화장품·맥 틴트
 # ---------------------------------------------------------------------------
 
-SIMILAR_VERSION = 5  # 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
+SIMILAR_VERSION = 6  # 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
 SIMILAR_MIN_CO = 0.05  # 두 키워드 중 글이 적은 쪽 블로그 글의 5% 이상이 둘을 함께 쓰면 연관 키워드로 본다
 SIMILAR_POOL = 150     # 함께 언급을 확인할 후보 수 (연관 키워드 중 검색량 많은 순)
 # 검색광고 API 에 이 말을 붙여 한 번 더 물어보면 제품·종류 이름(맥립스틱추천 → 맥칠리·맥루비우 …)이 많이 나온다
@@ -1446,9 +1446,10 @@ def discover_similar(
 # 띄어쓰기 비교: '맥허그미' 와 '맥 허그미' 중 블로그 글이 적은(경쟁이 덜한) 쪽을 알려 준다
 # 네이버 광고 검색량은 띄어쓰기를 구분하지 않으므로 같고, 블로그 글 수만 달라진다.
 # ---------------------------------------------------------------------------
-SPACING_VERSION = 1   # 띄어쓰기 비교 방식이 바뀌면 올린다 (6시간 저장 결과를 새로 계산하게 함)
+SPACING_VERSION = 2   # 띄어쓰기 비교 방식이 바뀌면 올린다 (6시간 저장 결과를 새로 계산하게 함)
 SPACING_GAP = 0.8     # 한쪽 글이 다른 쪽의 80% 미만이면 그쪽이 낫다고 본다 (그 사이는 '비슷함')
 SPACING_LIMIT = 30    # 추천 순 상위 몇 개까지 띄어 쓴 형태를 확인할지 (API 호출 절약)
+SPACING_FORMS = 4     # 키워드 하나에 비교해 볼 띄어쓰기 형태 수
 
 
 def space_form(keyword: str, words) -> str:
@@ -1490,10 +1491,30 @@ def spacing_words(query: str, tokens: list[str] | None = None) -> list[str]:
     return words + [w for w in common | places if len(w) >= 2]
 
 
+def space_forms(keyword: str, words, limit: int = SPACING_FORMS) -> list[str]:
+    """
+    띄어 쓰는 방법 여러 가지. '부산해운대암소갈비' → 다 띄운 '부산 해운대 암소 갈비' 와
+    한 군데씩 붙인 '부산 해운대 암소갈비', '부산해운대 암소 갈비', '부산 해운대암소 갈비' …
+    """
+    full = space_form(keyword, words)
+    if not full:
+        return []
+    parts = full.split(" ")
+    forms = [full]
+    for j in range(len(parts) - 2, -1, -1):  # 뒤쪽부터 한 군데씩 붙이기 ('암소 갈비' → '암소갈비' 먼저)
+        merged = parts[:j] + [parts[j] + parts[j + 1]] + parts[j + 2:]
+        if len(merged) > 1:
+            forms.append(" ".join(merged))
+    return list(dict.fromkeys(forms))[:limit]
+
+
 def check_spacing(api: OpenApiClient, df: pd.DataFrame, words, limit: int = SPACING_LIMIT,
                   workers: int = 12) -> pd.DataFrame:
     """
-    상위 키워드마다 띄어 쓴 형태('맥 허그미')의 블로그 글 수를 조회해 붙여 쓴 형태와 비교한다.
+    상위 키워드마다 띄어 쓴 여러 형태('부산 해운대 암소갈비', '부산 해운대 암소 갈비' …)의 블로그 글 수를 조회해
+    가장 적은 형태를 붙여 쓴 형태와 비교한다.
+      1) 형태마다 블로그 누적 글 수(1번 호출)로 가장 적은 형태를 고르고
+      2) 그 형태만 최근 30일 글 수를 센다 (호출 절약)
     붙인 칸: '띄어 쓴 형태', '띄어 쓴 월 블로그 발행', '띄어쓰기'(띄어 쓰기 추천/붙여 쓰기 추천/비슷함), '추천 표기'
     """
     if df is None or df.empty or "키워드" not in df.columns:
@@ -1506,23 +1527,37 @@ def check_spacing(api: OpenApiClient, df: pd.DataFrame, words, limit: int = SPAC
         return df
     jobs = {}
     for i, kw in df["키워드"].head(limit).items():
-        s = space_form(kw, words)
-        if s:
-            jobs[i] = s
+        fs = space_forms(kw, words)
+        if fs:
+            jobs[i] = fs
 
-    def work(s: str):
+    def total(s: str):
         try:
-            total = api.blog_total(s)
-            if not recent:
-                return total
+            return api.blog_total(s)
+        except Exception:
+            return None
+
+    forms = sorted({f for fs in jobs.values() for f in fs})
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        totals = dict(zip(forms, ex.map(total, forms)))
+    best = {}
+    for i, fs in jobs.items():
+        ok = [f for f in fs if totals.get(f) is not None]
+        if ok:
+            best[i] = min(ok, key=lambda f: (totals[f], fs.index(f)))
+
+    def month(s: str):
+        if not recent:
+            return totals[s]
+        try:
             n, _ = api.blog_recent_count(s)
-            return min(n, total)
+            return min(n, totals[s])
         except Exception:
             return None
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        got = dict(zip(jobs, ex.map(work, jobs.values())))
-    for i, s in jobs.items():
+        got = dict(zip(best, ex.map(month, best.values())))
+    for i, s in best.items():
         n, cur = got[i], df.at[i, col]
         if n is None or cur is None or pd.isna(cur):
             continue

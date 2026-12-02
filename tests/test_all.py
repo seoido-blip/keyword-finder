@@ -397,6 +397,23 @@ def test_spacing_check():
     assert out.loc["맥멀잇오버", "띄어쓰기"] == "비슷함"
     assert out.loc["반티", "띄어쓰기"] == "" and out.loc["반티", "추천 표기"] == "반티"
 
+    # 여러 띄어쓰기 중 글이 가장 적은 형태를 고른다: '부산 해운대 암소갈비'(1,500) < 붙여 쓴 형태(3,000)
+    w2 = analyzer.spacing_words("부산카페", ["부산", "카페"])
+    assert "부산 해운대 암소갈비" in analyzer.space_forms("부산해운대암소갈비", w2)
+
+    class Api2:
+        totals = {"부산 해운대 암소 갈비": 9000, "부산 해운대 암소갈비": 4000, "부산 해운대암소 갈비": 8000,
+                  "부산해운대 암소 갈비": 9500}
+
+        def blog_total(self, q):
+            return self.totals[q]
+
+        def blog_recent_count(self, q):
+            return {"부산 해운대 암소갈비": 1500}.get(q, 9999), False
+    df2 = pd.DataFrame({"키워드": ["부산해운대암소갈비"], "월 블로그 발행": [3000]})
+    r = analyzer.check_spacing(Api2(), df2, w2).iloc[0]
+    assert r["추천 표기"] == "부산 해운대 암소갈비" and r["띄어 쓴 월 블로그 발행"] == 1500, r.to_dict()
+
 
 def test_classify_query():
     """검색어 종류: 업장·숙소 이름 / 지역·명소 + 업종 / 상품·주제"""

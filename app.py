@@ -148,9 +148,16 @@ def rec_cards(records: list[dict], name_col: str = "키워드", rank_label: str 
         title = rd.get("추천 표기") or rd[name_col] if name_col == "키워드" else rd[name_col]
         sub = (f'<div class="rk" style="margin:-6px 0 8px">{escape(rd["키워드"])}</div>'
                if name_col != "키워드" else "")
-        if spaced:  # '맥허그미' 보다 '맥 허그미' 로 쓰는 게 블로그 글이 적다
-            sub += (f'<div class="rk" style="margin:-6px 0 8px;color:#1c7ed6">␣ 띄어 쓰기 추천 · 붙여 쓰면 월 블로그 '
-                    f'{fmt(rd["월 블로그 발행"])} → 띄어 쓰면 {fmt(rd["띄어 쓴 월 블로그 발행"])}</div>')
+        judge = str(rd.get("띄어쓰기") or "")
+        sp_n = rd.get("띄어 쓴 월 블로그 발행")
+        if judge and name_col == "키워드" and sp_n is not None and not pd.isna(sp_n):
+            # 붙여 쓴 형태와 띄어 쓴 형태의 월 블로그 글 수를 항상 같이 보여 준다 (검색량은 둘이 같음)
+            other = rd["키워드"] if spaced else rd.get("띄어 쓴 형태", "")
+            color = "#1c7ed6" if spaced else "#868e96"
+            label = "␣ 띄어 쓰기 추천" if spaced else judge
+            sub += (f'<div class="rk" style="margin:-6px 0 8px;color:{color}">{escape(label)} · '
+                    f'붙여 쓰면 블로그 {fmt(rd["월 블로그 발행"])} / 띄어 쓰면 {fmt(sp_n)}'
+                    f'{"" if spaced else " (" + escape(str(other)) + ")"}</div>')
         est = "*" if rd.get("추정") else ""
         tag = ('<span class="tg">🔁 비슷한 표현</span>' if rd.get("출처") == "비슷한 표현" else "")
         html += (

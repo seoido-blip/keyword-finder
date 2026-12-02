@@ -241,6 +241,7 @@ def keyword_detail(ad: SearchAdClient, api: OpenApiClient, keyword: str) -> dict
         f_recent = ex.submit(api.blog_recent_count, keyword)
         f_daily = ex.submit(api.datalab_trend, keyword, start=end - timedelta(days=59), end=end, unit="date")
         f_month = ex.submit(api.datalab_trend, keyword, months=12, unit="month")
+        f_probe = ex.submit(spacing_probe, api, keyword)
     related = f_rel.result()
     row = next((r for r in related if r["키워드"].replace(" ", "").lower() == kw.lower()), None)
     if row is None:
@@ -267,6 +268,7 @@ def keyword_detail(ad: SearchAdClient, api: OpenApiClient, keyword: str) -> dict
         "mobile_share": row["모바일 검색량"] / base * 100,
         "clicks": row["PC 클릭수"] + row["모바일 클릭수"],
         "month": {"ok": False}, "trend": [], "trend_error": None,
+        "spacing_test": f_probe.result(),
     }
     try:
         daily = f_daily.result()
@@ -1446,7 +1448,7 @@ def discover_similar(
 # 띄어쓰기 비교: '맥허그미' 와 '맥 허그미' 중 블로그 글이 적은(경쟁이 덜한) 쪽을 알려 준다
 # 네이버 광고 검색량은 띄어쓰기를 구분하지 않으므로 같고, 블로그 글 수만 달라진다.
 # ---------------------------------------------------------------------------
-SPACING_VERSION = 3   # 띄어쓰기 비교 방식이 바뀌면 올린다 (6시간 저장 결과를 새로 계산하게 함)
+SPACING_VERSION = 4   # 띄어쓰기 비교 방식이 바뀌면 올린다 (6시간 저장 결과를 새로 계산하게 함)
 SPACING_GAP = 0.8     # 한쪽 글이 다른 쪽의 80% 미만이면 그쪽이 낫다고 본다 (그 사이는 '비슷함')
 SPACING_LIMIT = 20    # 추천 순 상위 몇 개까지 띄어 쓴 형태를 확인할지 (API 호출 절약)
 SPACING_FORMS = 3     # 키워드 하나에 비교해 볼 띄어쓰기 형태 수
@@ -1573,3 +1575,28 @@ def check_spacing(api: OpenApiClient, df: pd.DataFrame, words, limit: int = SPAC
     if changed and "추천점수" in df.columns:
         df = df.sort_values("추천점수", ascending=False, kind="stable").reset_index(drop=True)
     return df
+
+
+def spacing_probe(api: OpenApiClient, keyword: str) -> list[dict]:
+    """
+    시험용: 네이버 검색 API 가 띄어쓰기·따옴표를 구분하는지 본다. (블랙키위는 '부산해운대암소갈비' 3,000 /
+    '부산 해운대 암소갈비' 1,500 처럼 다르게 나오는데, API 는 거의 같게 나와서)
+    붙여 쓴 / 띄어 쓴 / "붙여 쓴" / "띄어 쓴" 네 가지의 누적·최근 30일 블로그 글 수를 센다.
+    """
+    glued = keyword.replace(" ", "")
+    spaced = keyword.strip() if " " in keyword.strip() else space_form(glued, spacing_words(keyword))
+    qs = [glued] + ([spaced] if spaced and spaced != glued else [])
+    qs += [f'"{q}"' for q in qs]
+
+    def one(q: str) -> dict:
+        try:
+            total = api.blog_total(q)
+            n, est = api.blog_recent_count(q)
+            return {"검색어": q, "누적": total, "최근 30일": min(n, total), "추정": est}
+        except Exception as e:
+            return {"검색어": q, "오류": str(e)[:100]}
+    try:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            return list(ex.map(one, qs))
+    except Exception:
+        return []

@@ -52,6 +52,8 @@ def rows_from_detail(detail: dict) -> list[dict]:
         "블로그 포화(%)": round(detail["sat"]["블로그"], 2), "카페 포화(%)": round(detail["sat"]["카페"], 2),
         "등급": detail["grade"], "연관 키워드 수": len(detail.get("related") or []),
     }
+    if detail.get("spacing_test"):  # 띄어쓰기·따옴표 시험 결과 (API 가 띄어쓰기를 구분하는지 확인용)
+        data["띄어쓰기 시험"] = detail["spacing_test"]
     if detail.get("month", {}).get("ok"):
         data["이번 달 예상"] = detail["month"]
     return [{

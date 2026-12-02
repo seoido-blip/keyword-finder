@@ -452,7 +452,7 @@ if submitted:
     st.session_state["jobs"] = start_jobs(kw, qkind)
     try:
         with st.spinner(f"‘{query.strip()}’ 분석 중… (10~30초)"):
-            detail = cached("detail", (query.strip(),), lambda: remembered(keyword_detail(ad, api, query.strip()), _st.rows_from_detail))
+            detail = cached("detail", (query.strip(), _an.SPACING_VERSION), lambda: remembered(keyword_detail(ad, api, query.strip()), _st.rows_from_detail))
     except Exception as e:
         st.error(f"오류: {type(e).__name__} {e}")
         st.stop()
@@ -490,6 +490,9 @@ with tab1:
     m2.markdown(mini("검색 광고 경쟁", row.get("광고 경쟁") or "-"), unsafe_allow_html=True)
     m3.markdown(mini("월평균 광고 클릭수", fmt(detail["clicks"])), unsafe_allow_html=True)
     m4.markdown(mini("모바일 검색 비중", f"{detail['mobile_share']:.0f}%"), unsafe_allow_html=True)
+    if detail.get("spacing_test"):
+        with st.expander("🧪 띄어쓰기 시험 (네이버 API 가 띄어쓰기·따옴표를 구분하는지 확인)"):
+            st.dataframe(pd.DataFrame(detail["spacing_test"]), use_container_width=True, hide_index=True)
     st.write("")
 
     left, right = st.columns(2)

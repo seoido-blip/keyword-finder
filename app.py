@@ -661,6 +661,13 @@ with tab6:
                        f"관련 있는 {sinfo.get('similar', len(sdf))}개를 찾고, 그중 {len(sdf)}개의 발행량을 조회했습니다"
                        + (f" · 검색어 ‘{detail['keyword']}’ 월간 검색량 {fmt(seed['월간 검색량'])}" if seed else "")
                        + " · 더 많이 보려면 왼쪽 ‘발행량을 조회할 후보 수’를 늘리세요.")
+            mined_found = [k for k in sinfo.get("mined", []) if k in set(sdf["키워드"].map(_an._norm))]
+            if mined_found:
+                st.markdown("#### 🧴 블로그 글에서 찾은 제품·종류 이름")
+                st.caption(f"‘{detail['keyword']}’ 블로그 글에 자주 나오는 이름 중 검색량이 있는 것 (월간 검색량)")
+                vol_of = dict(zip(sdf["키워드"].map(_an._norm), sdf["월간 검색량"]))
+                chips = "".join(f'<span class="kf-chip">{escape(k)}<b>{fmt(vol_of[k])}</b></span>' for k in mined_found[:30])
+                st.markdown(f'<div class="kf-chips">{chips}</div>', unsafe_allow_html=True)
             st.markdown("#### 🏆 검색량 많고 글은 적은 연관 키워드 TOP 12")
             st.caption("추천점수 순(검색량 점수 50 + 경쟁 점수 50) · 모든 숫자는 한 달 기준 · * 표시 = 글이 많아 발행 속도로 추정")
             st.markdown(rec_cards(sdf.head(12).to_dict("records")), unsafe_allow_html=True)
@@ -692,14 +699,18 @@ with tab6:
             view.to_excel(buf, index=False, sheet_name="연관키워드")
             st.download_button("⬇️ 연관 키워드 엑셀 다운로드", buf.getvalue(), f"{detail['keyword']}_연관키워드.xlsx",
                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-            with st.expander("ℹ️ ‘관련 있다’는 어떻게 판단하나요?"):
+            with st.expander("ℹ️ 어떻게 찾나요?"):
                 st.markdown(
-                    "글자가 달라도(보다스테이 ↔ 광안리숙소, 단체복 ↔ 반티) 찾을 수 있도록 아래 근거로 판단합니다.\n"
-                    f"- **함께 언급**: ‘검색어’ 블로그 글 중 그 키워드도 함께 쓴 글의 비율. **{_an.SIMILAR_MIN_CO * 100:.0f}% 이상**이면 넣습니다.\n"
-                    "- **같은 틀**: 앞말 또는 뒷말이 같은 키워드 (‘반티 **제작**’, ‘**맥** 화장품’)\n"
-                    "- **연관 반복**: 검색어의 연관 키워드에도, 그 연관 키워드들의 연관 키워드에도 나오는 것 "
-                    "(‘같은 틀’과 함께면 넣습니다)\n"
-                    f"- 네이버 연관 키워드 중 최소 월간 검색량 이상인 것을 검색량 많은 순으로 최대 {_an.SIMILAR_POOL}개 확인합니다."
+                    "**후보 모으기**\n"
+                    "- 네이버 연관 키워드: 검색어 → 검색량 많은 연관 5개 + ‘검색어 추천·인기·색상·종류·가격·후기’ → "
+                    "함께 언급 많은 5개로 한 번 더 (3단계)\n"
+                    "- 블로그 글: ‘맥 립스틱’ 글 100개에 자주 나오는 ‘맥 ○○’ 이름(맥 허그미·맥 멀잇오버 …)\n"
+                    "**관련 있다고 보는 근거** (하나라도)\n"
+                    f"- **함께 언급**: ‘검색어 + 키워드’ 블로그 글 수 ÷ 둘 중 글이 적은 쪽의 글 수 ≥ {_an.SIMILAR_MIN_CO * 100:.0f}% "
+                    "(‘맥허그미’는 ‘맥 허그미’처럼 띄어서 찾아요)\n"
+                    "- **블로그 글에 자주 나옴**: 검색어 블로그 글 2개 이상에 나온 이름\n"
+                    "- **같은 틀 + 연관 반복**: 앞말·뒷말이 같고, 두 단계 이상 연관 키워드에 나옴\n"
+                    "결과는 **추천점수 순**(검색량 많고 블로그 글 적은 순)이고, 더 많이 보려면 ‘발행량을 조회할 후보 수’를 늘리세요."
                 )
 
 # ---------------------------------------------------------------- 탭4: 지역 키워드

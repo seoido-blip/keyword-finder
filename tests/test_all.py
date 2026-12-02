@@ -324,7 +324,7 @@ def test_similar_keywords():
             return 10000
         if q.startswith("단체복 제작 "):
             return together.get(q.split(" ", 2)[2], 0)
-        return 3000
+        return 10000  # 후보 키워드 혼자 찾은 글 수
 
     s = FakeNaver(vol, rel, blog_total=blog_total, recent={k: 1 for k in vol})
     df, info = analyzer.discover_similar(SearchAdClient("k", "s", "1", session=s), OpenApiClient("i", "c", session=s),
@@ -339,6 +339,38 @@ def test_similar_keywords():
     assert "작은검색" not in got.index  # 검색량 기준 미만
     assert "함께 언급 40%" in got.loc["단체티제작", "비슷한 근거"] and got.loc["단체티제작", "함께 언급(%)"] == 40.0
     assert list(df["추천점수"]) == sorted(df["추천점수"], reverse=True)  # 검색량 많고 글 적은 순(추천점수)
+
+
+def test_similar_mines_product_names():
+    """'맥 립스틱' → 블로그 글에 자주 나오는 '맥 허그미·맥 멀잇오버·맥 셀아웃'을 찾는다 (검색광고 연관에 없어도)."""
+    vol = {"맥립스틱": (3000, 20000), "맥화장품": (2000, 12000), "맥허그미": (800, 6000), "맥멀잇오버": (300, 2500),
+           "맥셀아웃": (200, 1800), "맥북": (30000, 90000), "립스틱추천": (4000, 30000)}
+    rel = {"맥립스틱": ["맥립스틱", "맥화장품", "립스틱추천", "맥북"]}
+    posts = ["맥 허그미 발색 후기", "맥 립스틱 추천 맥 허그미 맥 멀잇오버", "맥 멀잇오버 맥 셀아웃 비교", "맥 셀아웃 데일리 맥 허그미"]
+
+    def blog_total(q):
+        table = {"맥 립스틱": 100000, "맥 허그미": 5000, "맥 립스틱 맥 허그미": 3000, "맥 멀잇오버": 2000,
+                 "맥 립스틱 맥 멀잇오버": 900, "맥 셀아웃": 1500, "맥 립스틱 맥 셀아웃": 600, "맥 화장품": 50000,
+                 "맥 립스틱 맥 화장품": 8000, "맥 북": 400000, "맥 립스틱 맥 북": 100, "립스틱추천": 80000,
+                 "맥 립스틱 립스틱추천": 9000}
+        return table.get(q, 0)
+    fake = FakeNaver(vol, rel, blog_total=blog_total, recent={k: 1 for k in vol})
+
+    class S(FakeNaver):
+        def get(self, url, params=None, headers=None, timeout=None):
+            if "blog" in url and params.get("display") == 100 and params.get("sort") == "sim":
+                return R({"items": [{"title": t, "description": ""} for t in posts]})
+            return fake.get(url, params, headers, timeout)
+    s = S(vol, rel, blog_total=blog_total)
+    df, info = analyzer.discover_similar(SearchAdClient("k", "s", "1", session=s), OpenApiClient("i", "c", session=s),
+                                         "맥 립스틱", min_volume=100)
+    got = df.set_index("키워드")
+    assert {"맥허그미", "맥멀잇오버", "맥셀아웃"} <= set(got.index), set(got.index)
+    assert "블로그 글에 자주 나옴" in got.loc["맥허그미", "비슷한 근거"]
+    assert got.loc["맥허그미", "함께 언급(%)"] == 60.0  # '맥 허그미'(띄어 쓴 말)로 찾은 글 5,000개 중 3,000개
+    assert "맥화장품" in got.index  # 함께 언급 16%
+    assert "맥북" not in got.index  # 맥 립스틱 글과 거의 같이 안 나옴
+    assert set(info["mined"]) >= {"맥허그미", "맥멀잇오버", "맥셀아웃"}
 
 
 def test_classify_query():

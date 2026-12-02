@@ -1260,9 +1260,40 @@ def discover_place(
 # 비슷한 키워드: '단체복 제작' → 단체티 제작·반티 제작 / '맥 립스틱' → 맥 화장품·맥 틴트
 # ---------------------------------------------------------------------------
 
-SIMILAR_VERSION = 3  # 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
-SIMILAR_MIN_CO = 0.03  # 검색어 블로그 글 중 3% 이상이 후보 키워드도 함께 언급하면 연관 키워드로 본다
+SIMILAR_VERSION = 4  # 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
+SIMILAR_MIN_CO = 0.05  # 두 키워드 중 글이 적은 쪽 블로그 글의 5% 이상이 둘을 함께 쓰면 연관 키워드로 본다
 SIMILAR_POOL = 150     # 함께 언급을 확인할 후보 수 (연관 키워드 중 검색량 많은 순)
+# 검색광고 API 에 이 말을 붙여 한 번 더 물어보면 제품·종류 이름(맥립스틱추천 → 맥칠리·맥루비우 …)이 많이 나온다
+SIMILAR_HINT_SUFFIXES = ["추천", "인기", "색상", "종류", "가격", "후기"]
+# 블로그에서 '맥 ○○'를 캐낼 때 제품 이름이 아닌 말
+_PHRASE_STOP = set("""
+추천 후기 가격 색상 리뷰 인기 신상 정품 세일 할인 구매 사용 컬러 제품 브랜드 공식 매장 면세점 백화점 온라인 사이트 이벤트 선물
+종류 순위 비교 정리 모음 발색 테스트 리스트 신제품 출시 한정 세트 기획 구성 정보 소개 사진 영상 내돈내산 솔직 데일리
+""".split())
+_JOSA = ("으로", "에서", "에게", "까지", "부터", "처럼", "보다", "이랑", "랑", "을", "를", "이", "가", "은", "는", "의", "도", "에", "와",
+         "과", "로", "만")
+
+
+def mine_phrases(docs: list[str], head: str, min_docs: int = 2) -> list[tuple[str, int]]:
+    """
+    블로그 글에서 '맥 허그미', '맥 멀잇오버'처럼 앞말(head) 뒤에 자주 붙는 이름을 캐낸다.
+    → [('맥허그미', 5), ('맥멀잇오버', 3)] (나온 글 수)
+    """
+    pat = re.compile(re.escape(head) + r"\s?([가-힣A-Za-z]{2,10})")
+    counts: dict[str, int] = {}
+    for d in docs:
+        found = set()
+        for w in pat.findall(d):
+            for j in _JOSA:  # '허그미를' → '허그미'
+                if w.endswith(j) and len(w) - len(j) >= 2:
+                    w = w[: -len(j)]
+                    break
+            w = _norm(w)
+            if len(w) >= 2 and w not in _PHRASE_STOP and not any(w.startswith(s) for s in _PHRASE_STOP):
+                found.add(f"{head}{w}")
+        for k in found:
+            counts[k] = counts.get(k, 0) + 1
+    return sorted(((k, c) for k, c in counts.items() if c >= min_docs), key=lambda x: x[1], reverse=True)
 
 
 def discover_similar(
@@ -1276,26 +1307,56 @@ def discover_similar(
 ) -> tuple[pd.DataFrame, dict]:
     """
     검색어와 함께 검색·언급되는 연관 키워드를 넓게 모아, 검색량은 많고 발행량은 적은 순(추천점수)으로 고른다.
-    글자가 달라도(보다스테이 → 광안리숙소·광안리호텔, 단체복 제작 → 반티 제작) 찾을 수 있게 아래 근거로 판단한다.
-      ① 함께 언급: 블로그에서 '검색어 + 후보'로 찾은 글 수 ÷ '검색어'로 찾은 글 수 — 검색어 글의 몇 %가 후보도 말하는지
-      ② 같은 틀: 앞말 또는 뒷말이 같다 ('반티제작' ← 뒷말 '제작', '맥화장품' ← 앞말 '맥')
-      ③ 연관 반복: 검색어의 연관 키워드에도, 그 연관 키워드들의 연관 키워드에도 나온다
-    남기는 기준: ①이 3% 이상, 또는 ②와 ③을 함께 만족. 후보는 연관 키워드 중 검색량 많은 순 최대 150개를 본다.
+    후보 모으기
+      - 검색광고 연관 키워드: 검색어 → 검색량 상위 5개 + '검색어+추천·인기·색상·종류·가격·후기' → 함께 언급 많은 5개 (3단계)
+      - 블로그 글에서 캐낸 이름: '맥 립스틱' 글에 자주 나오는 '맥 ○○'(맥 허그미·맥 멀잇오버 …)
+    관련 있다고 보는 근거 (하나라도)
+      ① 함께 언급: '검색어 + 후보' 블로그 글 수 ÷ (검색어·후보 중 글이 적은 쪽의 글 수) ≥ 5%
+         (검색광고 키워드는 붙여 쓰므로 '맥허그미' → '맥 허그미'처럼 띄어서 찾는다)
+      ② 블로그 글에 자주 나옴: 검색어 블로그 글 2개 이상에 나온 이름
+      ③ 같은 틀(앞말·뒷말이 같음) + 연관 반복(두 단계 이상 연관에 나옴)
     """
     q = _norm(query)
-    info: dict = {"seed": None, "tokens": [], "collected": 0, "checked": 0}
+    info: dict = {"seed": None, "tokens": [], "collected": 0, "checked": 0, "mined": []}
     first = ad.keyword_tool([query])
     rows = {_norm(r["키워드"]): r for r in first}
     info["seed"] = rows.get(q)
     tokens = [_norm(t) for t in split_tokens(query, [r["키워드"] for r in first])]
     info["tokens"] = tokens
     seen = {k: 1 for k in rows}
-    top = sorted((r for k, r in rows.items() if k != q), key=lambda r: r["월간 검색량"], reverse=True)[:5]
-    if top:
-        for r in ad.keyword_tool([t["키워드"] for t in top]):
+
+    def absorb(got: list[dict], asked: list[str]) -> list[str]:
+        """새로 받은 연관 키워드를 모은다. 물어본 힌트 자신이 되돌아온 것은 '연관 반복'으로 세지 않는다."""
+        asked_n = {_norm(a) for a in asked}
+        new = []
+        for r in got:
             k = _norm(r["키워드"])
-            rows.setdefault(k, r)
-            seen[k] = seen.get(k, 0) + 1
+            if k in asked_n and k in rows:
+                continue
+            if k in rows:
+                seen[k] = seen.get(k, 0) + 1
+            else:
+                rows[k], seen[k] = r, 1
+                new.append(k)
+        return new
+
+    # 2단계: 검색량 상위 연관 5개 + 검색어에 '추천·인기·색상…'을 붙인 힌트
+    top = sorted((r for k, r in rows.items() if k != q), key=lambda r: r["월간 검색량"], reverse=True)[:5]
+    hints = [t["키워드"] for t in top] + [f"{q}{s}" for s in SIMILAR_HINT_SUFFIXES]
+    absorb(_lookup(ad, hints, {}), hints)
+
+    # 블로그 글에서 '맥 ○○' 이름 캐내기 → 검색량 조회
+    try:
+        docs = [_clean(f"{it.get('title', '')} {it.get('description', '')}") for it in api.blog_items(query, 100)]
+    except Exception:
+        docs = []
+    mined: dict[str, int] = {}
+    if len(tokens) >= 2:
+        mined.update(dict(mine_phrases(docs, tokens[0])))
+    mined.pop(q, None)
+    if mined:
+        absorb(_lookup(ad, list(mined)[:40], {}), list(mined)[:40])
+    info["mined"] = sorted(mined, key=mined.get, reverse=True)
     info["collected"] = len(rows)
 
     def frame(k: str) -> str:
@@ -1306,11 +1367,19 @@ def discover_similar(
                 return f"뒷말 같음({tokens[-1]})"
         return ""
 
-    cands = [k for k, r in rows.items() if k != q and r["월간 검색량"] >= min_volume]
-    # 같은 틀·연관 반복인 것 먼저, 그다음 검색량 많은 순으로 최대 SIMILAR_POOL 개
-    cands.sort(key=lambda k: (bool(frame(k)), seen.get(k, 0) >= 2, rows[k]["월간 검색량"]), reverse=True)
-    cands = cands[:max(SIMILAR_POOL, max_check)]
-    info["checked"] = len(cands)
+    def spaced(k: str) -> str:
+        """'맥허그미' → '맥 허그미' (블로그에는 띄어 쓰는 경우가 많다)"""
+        for t in tokens:
+            if k.startswith(t) and len(k) > len(t):
+                return f"{t} {k[len(t):]}"
+        return rows[k]["키워드"] if k in rows else k
+
+    def pick(ks: list[str], n: int) -> list[str]:
+        ks = [k for k in ks if k != q and k in rows and rows[k]["월간 검색량"] >= min_volume]
+        ks.sort(key=lambda k: (k in mined, bool(frame(k)), seen.get(k, 0) >= 2, rows[k]["월간 검색량"]), reverse=True)
+        return ks[:n]
+
+    cands = pick(list(rows), max(SIMILAR_POOL, max_check))
     if not cands:
         return pd.DataFrame(), info
 
@@ -1320,11 +1389,13 @@ def discover_similar(
         base = 0
 
     def co(k: str) -> float:
-        """검색어 블로그 글 중 후보도 함께 언급하는 비율"""
+        """함께 언급 비율 = '검색어 + 후보' 글 수 ÷ 둘 중 글이 적은 쪽의 글 수"""
         if not base:
             return 0.0
         try:
-            return min(1.0, api.blog_total(f"{query} {rows[k]['키워드']}") / base)
+            s_ = spaced(k)
+            both, alone = api.blog_total(f"{query} {s_}"), api.blog_total(s_)
+            return min(1.0, both / max(1, min(base, alone)))
         except Exception:
             return 0.0
 
@@ -1335,34 +1406,29 @@ def discover_similar(
     strong = sorted((k for k in cands if cos[k] >= SIMILAR_MIN_CO),
                     key=lambda k: cos[k] * math.log10(max(rows[k]["월간 검색량"], 10)), reverse=True)[:5]
     if strong:
-        fresh = []
-        for r in ad.keyword_tool([rows[k]["키워드"] for k in strong]):
-            k = _norm(r["키워드"])
-            if k in rows:
-                seen[k] = seen.get(k, 0) + 1
-            else:
-                rows[k] = r
-                seen[k] = 1
-                fresh.append(k)
-        fresh = sorted((k for k in fresh if k != q and rows[k]["월간 검색량"] >= min_volume),
-                       key=lambda k: rows[k]["월간 검색량"], reverse=True)[:SIMILAR_POOL // 2]
+        asked = [rows[k]["키워드"] for k in strong]
+        fresh = pick(absorb(ad.keyword_tool(asked), asked), SIMILAR_POOL // 2)
         with ThreadPoolExecutor(max_workers=12) as ex:
             cos.update(zip(fresh, ex.map(co, fresh)))
         cands += fresh
-        info["collected"], info["checked"] = len(rows), len(cands)
+    info["collected"], info["checked"] = len(rows), len(cands)
 
     keep = []
     for k in cands:
-        fr, rep, c = frame(k), seen.get(k, 0) >= 2, cos[k]
-        if c >= SIMILAR_MIN_CO or (fr and rep):
-            why = [x for x in [f"함께 언급 {c * 100:.0f}%" if c >= SIMILAR_MIN_CO else "", fr,
+        fr, rep, c, m = frame(k), seen.get(k, 0) >= 2, cos[k], mined.get(k, 0)
+        if c >= SIMILAR_MIN_CO or m or (fr and rep):
+            why = [x for x in [f"블로그 글에 자주 나옴({m}개)" if m else "",
+                               f"함께 언급 {c * 100:.0f}%" if c >= SIMILAR_MIN_CO else "", fr,
                                "연관 반복" if rep else ""] if x]
             keep.append({**rows[k], "함께 언급(%)": round(c * 100, 1), "비슷한 근거": " · ".join(why)})
     info["similar"] = len(keep)
     if not keep:
         return pd.DataFrame(), info
-    # 발행량 조회는 검색량 많은 순으로 max_check 개 (조회 시간이 길어서)
-    df = pd.DataFrame(keep).sort_values("월간 검색량", ascending=False).head(max_check).reset_index(drop=True)
+    # 발행량 조회는 max_check 개: 블로그에서 캐낸 이름을 절반까지 먼저 챙기고, 나머지는 검색량 많은 순
+    kdf = pd.DataFrame(keep).sort_values("월간 검색량", ascending=False)
+    is_mined = kdf["키워드"].map(lambda x: _norm(x) in mined)
+    first_half = kdf[is_mined].head(max_check // 2)
+    df = pd.concat([first_half, kdf[~kdf.index.isin(first_half.index)]]).head(max_check).reset_index(drop=True)
     df["시드"] = False
     df = enrich_with_documents(api, df, count_recent, True, progress=progress)
     info["failed"] = df.loc[df["오류"].notna(), "키워드"].tolist()

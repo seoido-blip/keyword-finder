@@ -566,13 +566,65 @@ def test_nearby_from_map():
     names = {x["장소"] for x in out["spots"]}
     assert {"마곡나루역", "발산역", "마곡"} <= names and "홍대" not in names
     assert any(x.startswith("홍대") for x in out["rejected"])
-    kws = out["df"]["키워드"].tolist()
+    df = out["df"]
+    kws = df[df["기준 이상"]]["키워드"].tolist()
     assert kws[0] == "마곡맛집" and "발산역맛집" in kws and "마곡나루역맛집" in kws
     for bad in ["홍대맛집", "부산송정맛집", "마곡날씨", "마곡회식맛집", "마곡동맛집"]:  # 먼 곳·다른 지역·업종 없음·1,000 미만
         assert bad not in kws, bad
+    # 기준(1,000) 미만이어도 근처 키워드면 따로 담아 둔다 (화면에서 '기준 미만'으로 보여 줌)
+    assert set(df[~df["기준 이상"]]["키워드"]) == {"마곡동맛집", "마곡회식맛집"}
     assert not asked, "지도 주변 키워드는 블로그 글을 세지 않아야 빠르다"
     top = analyzer.nearby_saturation(api, out["df"], top=3)
     assert len(top) == 3 and "추천점수" in top.columns
+
+
+def test_nearby_seafood_sangin():
+    """오늘의수산 상인직영점(대구 달서구 상인동, 한식>생선회) → 상인역맛집·상인동맛집·월성동맛집·상인동횟집이 나와야 한다"""
+    vol = {"대구달서구맛집": (2000, 15000), "달서구맛집": (2000, 18000), "달서맛집": (500, 3000),
+           "상인동맛집": (1500, 9000), "상인맛집": (300, 2000), "상인역맛집": (1200, 8000),
+           "월성동맛집": (1000, 7000), "월성맛집": (200, 1500), "상인동횟집": (300, 1700), "월성동횟집": (100, 600),
+           "진천동맛집": (500, 3000), "진천맛집": (3000, 20000), "대곡동맛집": (300, 2000), "달서구횟집": (300, 2000),
+           "대구달서구횟집": (100, 500), "달서횟집": (100, 400)}
+    rel = {"대구달서구맛집": ["대구달서구맛집", "월성동맛집", "진천동맛집", "대곡동맛집"],
+           "상인동맛집": ["상인동맛집", "상인동횟집", "진천맛집"]}
+    ours = {"title": "오늘의수산 더프리미엄 상인직영점", "category": "한식>생선회",
+            "address": "대구광역시 달서구 상인동 1554", "roadAddress": "대구광역시 달서구 월곡로51길 31",
+            "mapx": str(int(128.537 * 1e7)), "mapy": str(int(35.818 * 1e7))}
+
+    def at(title, lat, lon, addr):
+        return {"title": title, "address": addr, "mapx": str(int(lon * 1e7)), "mapy": str(int(lat * 1e7))}
+    local = {
+        "대구 상인역": [at("상인역 대구1호선", 35.818, 128.540, "대구광역시 달서구 상인동 1")],
+        # 월성동: 이름이 든 업장은 없지만 지번 주소가 월성동인 가게가 나온다
+        "대구 월성동": [at("행복약국", 35.826, 128.528, "대구광역시 달서구 월성동 1234")],
+        "대구 진천동": [at("진천동 행정복지센터", 35.813, 128.523, "대구광역시 달서구 진천동 1")],
+        # 대곡동: 대구가 아닌 결과만 나오면 쓰지 않는다
+        "대구 대곡동": [at("대곡동 주민센터", 35.5, 127.0, "경상남도 진주시 대곡면 1")],
+    }
+    base = FakeNaver(vol, rel, blog_total=lambda q: 100)
+
+    class S(FakeNaver):
+        def get(self, url, params=None, headers=None, timeout=None):
+            if "local" in url:
+                q = params["query"]
+                if "오늘의수산" in q:
+                    return R({"items": [ours]})
+                return R({"items": local.get(q, [])})
+            return base.get(url, params, headers, timeout)
+
+    s = S(vol, rel, blog_total=lambda q: 100)
+    ad, api = SearchAdClient("k", "s", "1", session=s), OpenApiClient("i", "c", session=s)
+    out = analyzer.discover_nearby(ad, api, "오늘의수산 더프리미엄 상인직영점", radius_m=3000, min_volume=1000)
+    assert out["region"] == {"sido": "대구", "gu": "달서구", "dong": "상인동"}
+    assert "횟집" in out["words"]
+    names = {x["장소"] for x in out["spots"]}
+    assert {"상인동", "상인역", "월성동", "진천동"} <= names and "대곡동" not in names, names
+    df = out["df"]
+    kws = df["키워드"].tolist()
+    for k in ["상인동맛집", "상인역맛집", "월성동맛집", "상인동횟집", "월성맛집"]:
+        assert k in kws, k
+    assert "진천맛집" not in kws  # '진천'만 쓰면 충북 진천군
+    assert "대곡동맛집" not in kws
 
 
 def test_places_from_photo_text():

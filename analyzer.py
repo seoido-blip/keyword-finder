@@ -30,7 +30,7 @@ from typing import Callable
 import pandas as pd
 
 from naver_api import OpenApiClient, SearchAdClient
-from region import (GENERIC, SIDO_ALIASES, _short, extract_neighborhoods, keyword_forms, parse_region, region_label,
+from region import (GENERIC, SIDO_ALIASES, _other_region_names, _short, extract_neighborhoods, keyword_forms, parse_region, region_label,
                     sibling_keywords)
 
 
@@ -1266,7 +1266,7 @@ def discover_place(
 #   블로그 글 수를 세지 않고 검색광고 검색량과 지역 검색 좌표만 써서 빠르다 (보통 10~20초).
 # ---------------------------------------------------------------------------
 
-NEARBY_VERSION = 1  # 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
+NEARBY_VERSION = 2  # 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
 _URL = re.compile(r"https?://\S+")
 
 
@@ -1345,6 +1345,49 @@ def _stations_near(api: OpenApiClient, queries: list[str]) -> list[str]:
     return out
 
 
+# 지역 검색 세부 업종 → 사람들이 검색할 때 쓰는 말 ('한식>생선회' → 횟집)
+_DETAIL_WORDS = {"생선회": "횟집", "회": "횟집", "해산물": "횟집", "수산": "횟집", "육류": "고기집", "고기": "고기집",
+                 "돼지고기구이": "고기집", "소고기구이": "고기집", "이자카야": "술집", "요리주점": "술집", "치킨": "치킨",
+                 "국밥": "국밥", "중식": "중국집", "일식": "일식", "초밥": "초밥", "베이커리": "빵집"}
+
+
+def _dong_short(name: str, others: set[str]) -> str | None:
+    """'월성동' → '월성' (다른 지역 이름과 겹치면 None: '진천동' → '진천'은 충북 진천과 헷갈림)"""
+    if name.endswith("동") and len(name) >= 3:
+        s = re.sub(r"\d+$", "", name[:-1])
+        if len(s) >= 2 and s not in others:
+            return s
+    return None
+
+
+def _locate(api: OpenApiClient, sido: str, gu: str | None, name: str) -> tuple[float, float] | None:
+    """
+    장소 이름 → 좌표. 같은 시·도 결과만 쓴다 (다른 지방 '대곡동'을 잡지 않게).
+    동네('월성동')는 이름이 든 업장이 없어도 지번 주소에 그 동이 있는 업장 위치를 쓴다.
+    """
+    n = _norm(name)
+    is_dong = bool(re.search(r"[동읍면리가]$", n)) and not n.endswith("역")
+    qs = [f"{sido} {name}"] + ([f"{sido} {gu} {name}", f"{sido} {name} 행정복지센터"] if is_dong and gu else [])
+    for q in qs:
+        try:
+            items = api.local_search(q)
+        except Exception:
+            return None
+        for it in items:
+            addr = it.get("address") or it.get("roadAddress") or ""
+            pr = parse_region(addr) or {}
+            if pr.get("sido") and pr.get("sido") != sido:
+                continue
+            c = _coords(it)
+            if not c:
+                continue
+            if n in _norm(_clean(it.get("title"))):
+                return c
+            if is_dong and n in [re.sub(r"\d+", "", t) for t in (it.get("address") or "").split()]:
+                return c
+    return None
+
+
 def discover_nearby(
     ad: SearchAdClient,
     api: OpenApiClient,
@@ -1356,9 +1399,10 @@ def discover_nearby(
     """
     업장 근처(반경 radius_m)의 동네·역·명소 이름이 들어간 키워드를 월간 검색량 순으로 모은다.
       1) 지역 검색으로 업장 좌표·업종·주소
-      2) 주변 장소 후보: '구·동네 + 업종' 연관 키워드에 나온 동네·명소 + 근처 지하철역 + 내 동네
-      3) 후보마다 지도 위치를 찾아 반경 안만 남긴다
-      4) '장소 + 업종·메뉴' 연관 키워드 중 장소 이름과 업종·메뉴·특징 단어가 함께 있는 것
+      2) 주변 장소 후보: 내 동네·동네 이름 역('상인동' → 상인역) + '구·동네 + 업종' 연관 키워드의 동네·명소 + 근처 지하철역
+      3) 후보마다 지도 위치를 찾아 반경 안만 남긴다 (같은 시·도 결과만)
+      4) 장소 × (업종·세부 업종·메뉴) 키워드와 그 연관 키워드 중 장소 이름과 업종 단어가 함께 있는 것
+    결과 df 에는 검색량 50 이상을 모두 담고, '기준 이상' 칸으로 min_volume 이상인지 표시한다.
     """
     info = parse_map_input(text)
     raw_name = info["name"]
@@ -1366,7 +1410,8 @@ def discover_nearby(
     # 주소가 따로 있으면 첫 줄이 업장 이름, 한 줄만 넣었으면 '부산 해운대 스미스씨네농장'처럼 지역을 떼고 이름만
     name = _norm(raw_name) if info["address"] else _norm(r.get("category") or raw_name)
     out: dict = {"input": info, "name": name, "place": None, "local_error": None, "region": None,
-                 "spots": [], "rejected": [], "df": pd.DataFrame(), "base": None, "version": NEARBY_VERSION}
+                 "spots": [], "rejected": [], "df": pd.DataFrame(), "base": None, "words": [],
+                 "min_volume": min_volume, "version": NEARBY_VERSION}
     if not name:
         return out
 
@@ -1385,38 +1430,47 @@ def discover_nearby(
     if not sido:
         return out
     out["region"] = {"sido": sido, "gu": gu, "dong": dong}
+    others = set(_other_region_names(sido))
 
     cat_words = place_category_words((place or {}).get("category", ""))
     base = cat_words[0] if cat_words else "맛집"
     out["base"] = base
     menu_words = list(dict.fromkeys(_norm(m) for m in (menus or []) if _norm(m)))[:4]
-    words = list(dict.fromkeys([base] + cat_words[1:3] + menu_words))
+    detail = [_DETAIL_WORDS[w] for w in cat_words[1:] if w in _DETAIL_WORDS]
+    words = list(dict.fromkeys([base] + detail + menu_words + cat_words[1:3]))[:6]
+    out["words"] = words
     gw = _gu_word(gu) if gu else ""
+    dshort = _dong_short(dong, others) if dong else None
 
     # 1차: 구·동네 + 업종·메뉴 연관 키워드 → 주변 동네·명소 이름
     rows: dict[str, dict] = {}
-    hints = keyword_forms(sido, gu, base) + ([f"{dong}{base}"] if dong else [])
-    hints += [keyword_forms(sido, gu, m)[-1] for m in menu_words[:2]]
+    hints = keyword_forms(sido, gu, base)
+    if dong:
+        hints += [f"{dong}{base}"] + ([f"{dshort}{base}", f"{dshort}역{base}"] if dshort else [])
+    hints += [keyword_forms(sido, gu, w)[-1] for w in words[1:3]]
     _lookup(ad, list(dict.fromkeys(hints)), rows)
     cands: dict[str, str] = {}
     if dong:
         cands[dong] = "업장이 있는 동네"
+    if dshort:
+        cands[f"{dshort}역"] = "동네 이름 역"
     if gu:
-        for w in [base] + menu_words[:2]:
-            for h, _k in extract_neighborhoods({"sido": sido, "gu": gu, "category": w}, [x["키워드"] for x in rows.values()]):
+        kws = [x["키워드"] for x in rows.values()]
+        for w in words[:3]:
+            for h, _k in extract_neighborhoods({"sido": sido, "gu": gu, "category": w}, kws):
                 cands.setdefault(h, "연관 키워드")
-    st_q = [f"{dong} 역" if dong else "", f"{gw} 지하철역" if gw else ""]
+    st_q = [f"{dong} 지하철역" if dong else "", f"{gw} 지하철역" if gw else ""]
     for s in _stations_near(api, [q for q in st_q if q]):
         cands.setdefault(s, "근처 지하철역")
     skip = set(SIDO_ALIASES.get(sido, [])) | ({_norm(gu), _norm(gw)} if gu else set()) | {name}
-    names = [c for c in cands if _norm(c) not in skip and name not in _norm(c)][:25]
+    names = [c for c in cands if _norm(c) not in skip and name not in _norm(c) and _norm(c) not in others][:30]
 
     # 2차: 지도 위치로 반경 안만
     spots: list[dict] = []
     rejected: list[str] = []
     if here:
         with ThreadPoolExecutor(max_workers=6) as ex:
-            pos = list(ex.map(lambda c: here if c == dong else locate_place(api, sido, c), names))
+            pos = list(ex.map(lambda c: here if c == dong else _locate(api, sido, gu, c), names))
         for c, p in zip(names, pos):
             d = _dist_m(here, p) if p else None
             if d is not None and d <= radius_m:
@@ -1429,33 +1483,40 @@ def discover_nearby(
     spots = spots[:15]
     out["rejected"] = rejected
 
-    # 3차: 장소 × 업종·메뉴 → 연관 키워드
-    hints = [f"{s['장소']}{w}" for s in spots for w in words[:4]]
+    # 3차: 장소(+'월성동'→'월성') × 업종·세부 업종·메뉴 → 검색량 + 연관 키워드
+    forms: list[tuple[str, dict]] = []  # (키워드에 나오는 이름, 장소)
+    for sp in spots:
+        forms.append((_norm(sp["장소"]), sp))
+        sh = _dong_short(sp["장소"], others)
+        if sh:
+            forms.append((sh, sp))
+    hints = [f"{f}{w}" for f, _sp in forms for w in words[:4]]
     _lookup(ad, [h for h in dict.fromkeys(hints) if _norm(h) not in rows], rows)
 
     # 장소 이름(긴 것 먼저) + 업종·메뉴·특징 단어가 함께 있는 키워드만
-    places = sorted([(s["장소"], s["거리(m)"]) for s in spots], key=lambda x: len(x[0]), reverse=True)
-    if gu:
-        places += [(gw, None), (_norm(gu), None)]
+    forms.sort(key=lambda x: len(x[0]), reverse=True)
+    gu_forms = [g for g in {gw, _norm(gu or "")} if g]
     word_norm = [_norm(w) for w in words]
     picked = []
     for k, row in rows.items():
-        hit = next(((p, d) for p, d in places if _norm(p) in k), None)
-        if not hit or row["월간 검색량"] < min_volume:
+        vol = row["월간 검색량"]
+        if vol < 50:
+            continue
+        sp = next((sp for f, sp in forms if f in k), None)
+        if sp is None and not any(g in k for g in gu_forms):
             continue
         if not (any(w in k for w in word_norm) or _category_like(k)):
             continue
-        if any(_norm(o) in k for o in _other_region_names_safe(sido, k, [p for p, _ in places])):
+        if any(o in k for o in _other_region_names_safe(sido, k, [f for f, _ in forms] + gu_forms)):
             continue
-        is_gu = hit[0] in (gw, _norm(gu or ""))
-        picked.append({**row, "장소": f"{gu} 전체" if is_gu else hit[0],
-                       "거리(m)": None if is_gu else hit[1]})
-    for s in spots:  # 장소마다 대표 키워드
-        ks = [p for p in picked if p["장소"] == s["장소"]]
+        picked.append({**row, "장소": sp["장소"] if sp else f"{gu} 전체",
+                       "거리(m)": sp["거리(m)"] if sp else None, "기준 이상": vol >= min_volume})
+    for sp in spots:  # 장소마다 대표 키워드 (기준 미만이어도 보여 준다)
+        ks = [p for p in picked if p["장소"] == sp["장소"]]
         top = max(ks, key=lambda p: p["월간 검색량"], default=None)
-        s["키워드 수"] = len(ks)
-        s["대표 키워드"] = top["키워드"] if top else ""
-        s["대표 검색량"] = top["월간 검색량"] if top else 0
+        sp["키워드 수"] = len(ks)
+        sp["대표 키워드"] = top["키워드"] if top else ""
+        sp["대표 검색량"] = top["월간 검색량"] if top else 0
     out["spots"] = spots
     if picked:
         out["df"] = (pd.DataFrame(picked).drop_duplicates("키워드")

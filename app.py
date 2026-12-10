@@ -525,21 +525,33 @@ def map_mode():
 
     df = out["df"]
     if df.empty:
-        st.info("조건에 맞는 키워드가 없어요. **최소 월간 검색량**을 낮추거나 **거리**를 늘려 보세요.")
+        st.info("근처 장소 이름이 들어간 키워드를 찾지 못했어요. **거리**를 늘려 보세요.")
         return
-    st.markdown(f"#### 🔎 업장 주변 검색 많은 키워드 {len(df)}개 (검색량 순)")
     show = df.copy()
     show["거리"] = show["거리(m)"].map(lambda d: "구 전체" if d is None or pd.isna(d) else
                                     (f"{int(d)}m" if d < 1000 else f"{d / 1000:.1f}km"))
     cols = ["키워드", "장소", "거리", "월간 검색량", "PC 검색량", "모바일 검색량", "광고 경쟁"]
-    st.dataframe(show[cols], use_container_width=True, hide_index=True, height=min(560, 38 + 35 * len(show)),
-                 column_config={"월간 검색량": st.column_config.NumberColumn(format="%d"),
-                                "PC 검색량": st.column_config.NumberColumn(format="%d"),
-                                "모바일 검색량": st.column_config.NumberColumn(format="%d")})
+    cfg = {c: st.column_config.NumberColumn(format="%d") for c in ["월간 검색량", "PC 검색량", "모바일 검색량"]}
+    minv = out.get("min_volume", 0)
+    over = show[show["기준 이상"]]
+    under = show[~show["기준 이상"]]
+    if over.empty:
+        st.warning(f"월간 검색량 **{minv:,} 이상**인 근처 키워드는 없어요. 대신 근처 키워드를 **검색량 순으로 모두** 보여 드려요.")
+        over, under = show, show.iloc[0:0]
+    else:
+        st.markdown(f"#### 🔎 업장 주변 검색 {minv:,} 이상 키워드 {len(over)}개 (검색량 순)")
+    st.dataframe(over[cols], use_container_width=True, hide_index=True, height=min(560, 38 + 35 * len(over)),
+                 column_config=cfg)
+    if not under.empty:
+        with st.expander(f"검색량 {minv:,} 미만 근처 키워드 {len(under)}개 더 보기"):
+            st.dataframe(under[cols], use_container_width=True, hide_index=True, column_config=cfg)
+    st.caption("검색에 쓴 업종 단어: " + " · ".join(out.get("words") or []) +
+               " — 다른 메뉴·업종 키워드도 보고 싶으면 위 **판매 메뉴** 칸에 적어 주세요.")
     buf = io.BytesIO()
-    show[cols].to_excel(buf, index=False, sheet_name="주변키워드")
-    st.download_button("⬇️ 엑셀 다운로드", buf.getvalue(), f"{out['name']}_주변키워드.xlsx",
+    show[cols + ["기준 이상"]].to_excel(buf, index=False, sheet_name="주변키워드")
+    st.download_button("⬇️ 엑셀 다운로드 (전체)", buf.getvalue(), f"{out['name']}_주변키워드.xlsx",
                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    df = df.loc[over.index]  # 경쟁도는 위 표(기준 이상)에서 확인한다
 
     st.markdown("#### 📝 블로그 쓰기 좋은지 확인")
     n = min(20, len(df))

@@ -421,6 +421,115 @@ def start_jobs(kw: str, qkind: str) -> dict:
 # ---------------------------------------------------------------- 검색창
 st.markdown('<div class="kf-head"><b>🔑 KEYWORD FINDER</b><span>네이버 키워드 검색량 · 발행량 · 포화지수</span></div>',
             unsafe_allow_html=True)
+
+MODES = ["🔍 키워드 분석", "🗺️ 지도로 주변 키워드 (빠름)"]
+mode = st.radio("모드", MODES, horizontal=True, label_visibility="collapsed", key="mode")
+
+
+def map_mode():
+    """네이버 지도 공유 내용(또는 업장 이름) → 업장 근처에서 검색 많은 키워드. 검색량만 봐서 빠르다."""
+    with st.form("map_form", border=False):
+        text = st.text_area(
+            "네이버 지도 공유 내용 또는 업장 이름", height=110,
+            placeholder="네이버 지도 앱에서 업장 → [공유] → [복사] 한 내용을 그대로 붙여 넣으세요.\n"
+                        "예)  [네이버 지도]\n      우수 마곡점\n      서울 강서구 마곡중앙로 161\n"
+                        "업장 이름만 적어도 돼요 (예: 우수 마곡점)")
+        c1, c2, c3 = st.columns([1, 1, 2])
+        radius = c1.selectbox("업장에서 거리", [1000, 2000, 3000, 5000], index=2,
+                              format_func=lambda m: f"{m // 1000}km 안")
+        minv = c2.number_input("최소 월간 검색량", 0, 1_000_000, 1000, step=500)
+        menus = c3.text_input("판매 메뉴 (선택)", placeholder="예: 갈비, 냉면 — 쉼표로 구분")
+        go = st.form_submit_button("🗺️ 주변 키워드 찾기", type="primary")
+    if go:
+        if not text.strip():
+            st.warning("지도 공유 내용이나 업장 이름을 넣어 주세요.")
+            return
+        opts = (text.strip(), radius, minv, menus_of(menus), _an.NEARBY_VERSION)
+        with st.spinner("업장 위치와 주변 키워드 찾는 중… (보통 10~20초)"):
+            try:
+                out = cached("nearby", opts, lambda: remembered(_an.discover_nearby(
+                    SearchAdClient(ad_key, ad_secret, ad_cid), OpenApiClient(cid, csec, provider),
+                    text.strip(), radius, minv, list(menus_of(menus))),
+                    lambda v: _st.rows_from_table("지도 주변 키워드", v["name"], v.get("df"),
+                                                  region_label(v["region"]) if v.get("region") else None)))
+            except Exception as e:
+                st.error(f"오류: {type(e).__name__} {e}")
+                return
+        st.session_state["near_out"], st.session_state["near_sat"] = out, None
+
+    out = st.session_state.get("near_out")
+    if not out:
+        st.caption("검색량만 보고 찾아서 빨라요. 블로그 경쟁도(포화지수)는 결과가 나온 뒤 **상위 20개만** 따로 확인할 수 있어요.")
+        return
+    place, reg = out.get("place"), out.get("region")
+    if place:
+        st.success(f"🏪 **{place['title']}** · {place['category'] or '업종 정보 없음'} · "
+                   f"{place['road_address'] or place['address']}")
+    elif out.get("local_error"):
+        st.warning("네이버 **지역 검색** API를 쓸 수 없어 업장 위치를 찾지 못했어요. 거리 확인 없이 같은 구 기준으로 찾았어요.")
+    else:
+        st.warning(f"네이버 지도에서 ‘{out['input']['name']}’ 업장을 찾지 못했어요. 지도에 나오는 이름 그대로 넣거나, "
+                   "공유 내용을 통째로 붙여 넣어 주세요.")
+    if not reg:
+        st.info("업장 위치(시·구)를 알 수 없어 주변 키워드를 만들지 못했어요.")
+        return
+
+    spots = out.get("spots") or []
+    if spots:
+        st.markdown("#### 🗺️ 업장 근처 장소")
+        sdf = pd.DataFrame(spots)
+        sdf["거리"] = sdf["거리(m)"].map(lambda d: "-" if d is None or pd.isna(d) else
+                                      (f"{int(d)}m" if d < 1000 else f"{d / 1000:.1f}km"))
+        st.dataframe(sdf[["장소", "거리", "대표 키워드", "대표 검색량", "키워드 수", "근거"]], use_container_width=True,
+                     hide_index=True, column_config={"대표 검색량": st.column_config.NumberColumn(format="%d")})
+    if out.get("rejected"):
+        st.caption(f"🚫 멀어서(또는 위치를 못 찾아서) 뺀 곳: {', '.join(out['rejected'][:15])}")
+
+    df = out["df"]
+    if df.empty:
+        st.info("조건에 맞는 키워드가 없어요. **최소 월간 검색량**을 낮추거나 **거리**를 늘려 보세요.")
+        return
+    st.markdown(f"#### 🔎 업장 주변 검색 많은 키워드 {len(df)}개 (검색량 순)")
+    show = df.copy()
+    show["거리"] = show["거리(m)"].map(lambda d: "구 전체" if d is None or pd.isna(d) else
+                                    (f"{int(d)}m" if d < 1000 else f"{d / 1000:.1f}km"))
+    cols = ["키워드", "장소", "거리", "월간 검색량", "PC 검색량", "모바일 검색량", "광고 경쟁"]
+    st.dataframe(show[cols], use_container_width=True, hide_index=True, height=min(560, 38 + 35 * len(show)),
+                 column_config={"월간 검색량": st.column_config.NumberColumn(format="%d"),
+                                "PC 검색량": st.column_config.NumberColumn(format="%d"),
+                                "모바일 검색량": st.column_config.NumberColumn(format="%d")})
+    buf = io.BytesIO()
+    show[cols].to_excel(buf, index=False, sheet_name="주변키워드")
+    st.download_button("⬇️ 엑셀 다운로드", buf.getvalue(), f"{out['name']}_주변키워드.xlsx",
+                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+    st.markdown("#### 📝 블로그 쓰기 좋은지 확인")
+    n = min(20, len(df))
+    if st.session_state.get("near_sat") is None:
+        st.caption(f"검색량 상위 {n}개의 최근 30일 블로그·카페 글 수를 세어 포화지수와 추천점수를 계산해요 (30초~1분).")
+        if st.button(f"📝 상위 {n}개 경쟁도 확인", type="primary"):
+            bar = st.progress(0.0, text="블로그 글 수 세는 중…")
+            sat = cached("nearby_sat", (tuple(df["키워드"].head(n)), n), lambda: _an.nearby_saturation(
+                OpenApiClient(cid, csec, provider), df, n,
+                progress=lambda d, t: bar.progress(d / t, text=f"블로그 글 수 세는 중… {d}/{t}")))
+            bar.empty()
+            st.session_state["near_sat"] = sat
+            st.rerun()
+    else:
+        sat = st.session_state["near_sat"]
+        st.caption("**찾는 사람은 많은데 글은 적은** 순서 · 모든 숫자는 한 달 기준 · * 표시 = 글이 많아 발행 속도로 추정")
+        st.markdown(rec_cards(sat.head(12).to_dict("records")), unsafe_allow_html=True)
+        st.dataframe(sat[["추천점수", "경쟁도", "키워드", "장소"] + MONTH_COLS], use_container_width=True,
+                     hide_index=True, column_config=MONTH_CFG)
+
+
+if mode == MODES[1]:
+    if not all([ad_key, ad_secret, ad_cid, cid, csec]):
+        st.error("API 키가 설정되지 않았습니다. (공용 사이트라면 관리자에게 문의하세요)" if DEPLOYED
+                 else "왼쪽 ‘API 키 설정’에 키 5개를 입력하고 저장해 주세요.")
+        st.stop()
+    map_mode()
+    st.stop()
 if "pending_query" in st.session_state:
     st.session_state["q"] = st.session_state.pop("pending_query")
     st.session_state["auto_submit"] = True

@@ -521,6 +521,60 @@ def test_cache_reuses_results():
         naver_api.USE_CACHE = False
 
 
+def test_nearby_from_map():
+    """네이버 지도 공유 내용 → 업장 반경 안 장소 이름이 들어간 키워드만 검색량 순으로 (블로그 글은 세지 않는다)"""
+    share = "[네이버 지도]\n우수 마곡점\n서울 강서구 마곡중앙로 161\nhttps://naver.me/xyz"
+    info = analyzer.parse_map_input(share)
+    assert info == {"name": "우수 마곡점", "address": "서울 강서구 마곡중앙로 161", "url": "https://naver.me/xyz"}
+    assert analyzer.parse_map_input("스미스씨네농장")["name"] == "스미스씨네농장"
+
+    vol = {"서울강서구맛집": (1000, 7000), "마곡맛집": (5000, 38000), "발산역맛집": (2000, 17000),
+           "마곡나루맛집": (1500, 12000), "홍대맛집": (9000, 90000), "부산송정맛집": (2000, 20000),
+           "마곡동맛집": (100, 800), "마곡날씨": (3000, 30000), "마곡나루역맛집": (1000, 8000),
+           "마곡회식맛집": (100, 500)}
+    rel = {"서울강서구맛집": ["서울강서구맛집", "마곡맛집", "발산역맛집", "마곡나루맛집", "홍대맛집", "부산송정맛집"],
+           "마곡맛집": ["마곡맛집", "마곡날씨", "마곡회식맛집", "마곡나루역맛집"]}
+    spots = {"마곡나루역": (37.567, 126.827), "마곡나루": (37.567, 126.827), "발산역": (37.558, 126.838),
+             "홍대": (37.557, 126.924), "마곡": (37.560, 126.832)}
+    ours = {"title": "우수 <b>마곡점</b>", "category": "음식점>한식", "address": "서울특별시 강서구 마곡동 757",
+            "roadAddress": "서울 강서구 마곡중앙로 161", "mapx": str(int(126.830 * 1e7)), "mapy": str(int(37.560 * 1e7))}
+    base = FakeNaver(vol, rel, blog_total=lambda q: 100, recent={k: 1 for k in vol})
+    asked = []
+
+    class S(FakeNaver):
+        def get(self, url, params=None, headers=None, timeout=None):
+            if "local" in url:
+                q = params["query"]
+                if "우수" in q:
+                    return R({"items": [ours]})
+                if q == "마곡동 역":
+                    return R({"items": [{"title": "마곡나루역 9호선", "category": "교통,수송>지하철,전철",
+                                         "mapx": "1268270000", "mapy": "375670000"}]})
+                for name in sorted(spots, key=len, reverse=True):
+                    if name in q:
+                        lat, lon = spots[name]
+                        return R({"items": [{"title": name, "mapx": str(int(lon * 1e7)), "mapy": str(int(lat * 1e7))}]})
+                return R({"items": []})
+            if "keywordstool" not in url:
+                asked.append(params["query"])
+            return base.get(url, params, headers, timeout)
+
+    s = S(vol, rel, blog_total=lambda q: 100)
+    ad, api = SearchAdClient("k", "s", "1", session=s), OpenApiClient("i", "c", session=s)
+    out = analyzer.discover_nearby(ad, api, share, radius_m=3000, min_volume=1000)
+    assert out["place"]["title"] == "우수 마곡점" and out["region"]["dong"] == "마곡동"
+    names = {x["장소"] for x in out["spots"]}
+    assert {"마곡나루역", "발산역", "마곡"} <= names and "홍대" not in names
+    assert any(x.startswith("홍대") for x in out["rejected"])
+    kws = out["df"]["키워드"].tolist()
+    assert kws[0] == "마곡맛집" and "발산역맛집" in kws and "마곡나루역맛집" in kws
+    for bad in ["홍대맛집", "부산송정맛집", "마곡날씨", "마곡회식맛집", "마곡동맛집"]:  # 먼 곳·다른 지역·업종 없음·1,000 미만
+        assert bad not in kws, bad
+    assert not asked, "지도 주변 키워드는 블로그 글을 세지 않아야 빠르다"
+    top = analyzer.nearby_saturation(api, out["df"], top=3)
+    assert len(top) == 3 and "추천점수" in top.columns
+
+
 def test_scoring():
     good = analyzer.recommend_score(39220, 2.19, True)
     bad = analyzer.recommend_score(39220, 300, True)

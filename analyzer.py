@@ -1287,6 +1287,47 @@ def parse_map_input(text: str) -> dict:
     return {"name": name, "address": address, "url": url}
 
 
+def places_from_text(api: OpenApiClient, text: str, limit: int = 10) -> list[dict]:
+    """
+    지도 사진에서 읽은 글자(OCR) → 네이버 지역 검색에 실제로 있는 업장·장소만 골라 돌려준다.
+    읽은 글자는 틀린 것이 많아서, 지역 검색 결과 이름과 맞는 줄만 쓴다. 업장이 먼저, 지하철역·교통은 뒤로.
+    """
+    lines = [re.sub(r"[^가-힣A-Za-z0-9 ]", " ", ln) for ln in (text or "").splitlines()]
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in lines]
+    hint = next((parse_region(ln) for ln in lines if parse_region(ln) and parse_region(ln).get("gu")), None)
+    cands: list[str] = []
+    for ln in lines:
+        n = _norm(ln)
+        if 2 <= len(n) <= 20 and len(re.findall(r"[가-힣]", n)) >= 2 and not _only_category_words(n) \
+                and not parse_region(ln) and n not in cands:
+            cands.append(n)
+    cands = cands[:30]
+
+    def look(c: str) -> dict | None:
+        qs = ([f"{_gu_word(hint['gu'])} {c}"] if hint else []) + [c]
+        for q in qs:
+            try:
+                items = api.local_search(q)
+            except Exception:
+                return None
+            for it in items:
+                t = _clean(it.get("title"))
+                tn = _norm(t)
+                if tn and (c in tn or (tn in c and len(tn) >= 3)):
+                    return {"title": t, "category": it.get("category", ""),
+                            "address": it.get("roadAddress") or it.get("address", ""), "read": c}
+        return None
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        found = [p for p in ex.map(look, cands) if p]
+    seen, out = set(), []
+    for p in sorted(found, key=lambda p: "교통" in p["category"] or "지하철" in p["category"]):
+        if p["title"] not in seen:
+            seen.add(p["title"])
+            out.append(p)
+    return out[:limit]
+
+
 def _stations_near(api: OpenApiClient, queries: list[str]) -> list[str]:
     """'마곡동 역' 같은 지역 검색 결과에서 지하철역 이름('마곡나루역')을 뽑는다."""
     out: list[str] = []

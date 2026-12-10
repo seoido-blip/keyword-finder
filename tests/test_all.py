@@ -575,6 +575,30 @@ def test_nearby_from_map():
     assert len(top) == 3 and "추천점수" in top.columns
 
 
+def test_places_from_photo_text():
+    """지도 사진에서 읽은 글자(틀린 글자 섞임) → 지역 검색에 실제로 있는 업장만, 업장 먼저 지하철역 뒤로"""
+    ocr = "마곡나루역\n우수 마곡점\n@@ 3분 ㅁ\n서울 강서구 마곡중앙로 161\n맛집\n럭키마트오\nLG아트센터"
+    db = {"우수마곡점": {"title": "우수 <b>마곡점</b>", "category": "음식점>한식", "roadAddress": "서울 강서구 마곡중앙로 161"},
+          "마곡나루역": {"title": "마곡나루역 9호선", "category": "교통,수송>지하철,전철", "roadAddress": "서울 강서구 마곡동"},
+          "lg아트센터": {"title": "LG아트센터 서울", "category": "문화,예술>공연장", "roadAddress": "서울 강서구 마곡중앙로 136"}}
+    asked = []
+
+    class S:
+        def get(self, url, params=None, headers=None, timeout=None):
+            q = params["query"]
+            asked.append(q)
+            n = q.replace(" ", "").lower().removeprefix("강서구").removeprefix("강서")
+            return R({"items": [db[n]] if n in db else []})
+
+    api = OpenApiClient("i", "c", session=S())
+    got = analyzer.places_from_text(api, ocr)
+    titles = [p["title"] for p in got]
+    assert titles == ["우수 마곡점", "LG아트센터 서울", "마곡나루역 9호선"], titles
+    assert got[0]["address"] == "서울 강서구 마곡중앙로 161"
+    assert any(q.startswith("강서") and q.endswith("우수마곡점") for q in asked), asked  # 사진에 주소가 보이면 그 구 이름을 붙여 찾는다
+    assert not any("맛집" == q for q in asked)  # 업종 단어만 있는 줄은 찾지 않는다
+
+
 def test_scoring():
     good = analyzer.recommend_score(39220, 2.19, True)
     bad = analyzer.recommend_score(39220, 300, True)

@@ -14,11 +14,12 @@ import streamlit as st
 import analyzer as _an
 import config as _cf
 import naver_api as _na
+import ocr as _ocr
 import region as _rg
 import storage as _st
 
 # 프로그램 파일이 업데이트되면 새로고침(F5)만으로 반영되도록 매번 다시 읽는다
-for _m in (_na, _cf, _rg, _an, _st):
+for _m in (_na, _cf, _rg, _an, _st, _ocr):
     importlib.reload(_m)
 
 from analyzer import (classify_query, discover, discover_place, discover_region, discover_similar, keyword_detail,
@@ -428,9 +429,46 @@ mode = st.radio("모드", MODES, horizontal=True, label_visibility="collapsed", 
 
 def map_mode():
     """네이버 지도 공유 내용(또는 업장 이름) → 업장 근처에서 검색 많은 키워드. 검색량만 봐서 빠르다."""
+    # 📷 지도 사진: 끌어다 놓기 · Ctrl+V 붙여넣기 (st.chat_input 이 둘 다 받는다)
+    st.markdown("**📷 지도 사진으로 찾기** — 지도 화면을 캡처해서 아래 칸에 **끌어다 놓거나 Ctrl+V로 붙여 넣고** ➤ 를 누르세요")
+    with st.container():
+        sent = st.chat_input("여기에 지도 사진을 끌어다 놓거나 붙여 넣기 (Ctrl+V)", key="map_pic",
+                             accept_file=True, file_type=["png", "jpg", "jpeg", "webp"])
+    if sent:
+        files = getattr(sent, "files", None) or []
+        typed = (getattr(sent, "text", "") or "").strip()
+        if files:
+            data = files[0].getvalue()
+            st.session_state["map_img"] = data
+            with st.spinner("사진 속 글자를 읽고 업장을 찾는 중…"):
+                try:
+                    found = _an.places_from_text(OpenApiClient(cid, csec, provider), _ocr.image_text(data))
+                    st.session_state["map_found"], st.session_state["map_ocr_err"] = found, None
+                except Exception as e:
+                    st.session_state["map_found"], st.session_state["map_ocr_err"] = [], str(e)
+        elif typed:  # 사진 없이 글자만 보냈으면 업장 이름으로 쓴다
+            st.session_state["map_text"] = typed
+    if st.session_state.get("map_img"):
+        found = st.session_state.get("map_found") or []
+        c1, c2 = st.columns([1, 2])
+        c1.image(st.session_state["map_img"], use_container_width=True)
+        with c2:
+            if st.session_state.get("map_ocr_err"):
+                st.warning(st.session_state["map_ocr_err"])
+            elif not found:
+                st.info("사진에서 업장 이름을 찾지 못했어요. 업장 이름이 크게 보이게 캡처하거나, 아래 칸에 이름을 직접 적어 주세요.")
+            else:
+                pick = st.radio("사진에서 찾은 곳 — 내 업장을 고르세요", range(len(found)),
+                                format_func=lambda i: f"{found[i]['title']} · {found[i]['category'].split('>')[-1]} · "
+                                                      f"{found[i]['address']}", key="map_pick")
+
+                def use_pick(p=found[pick]):
+                    st.session_state["map_text"] = f"{p['title']}\n{p['address']}"
+                st.button("✅ 이 업장으로 입력", on_click=use_pick, type="primary")
+
     with st.form("map_form", border=False):
         text = st.text_area(
-            "네이버 지도 공유 내용 또는 업장 이름", height=110,
+            "네이버 지도 공유 내용 또는 업장 이름", height=110, key="map_text",
             placeholder="네이버 지도 앱에서 업장 → [공유] → [복사] 한 내용을 그대로 붙여 넣으세요.\n"
                         "예)  [네이버 지도]\n      우수 마곡점\n      서울 강서구 마곡중앙로 161\n"
                         "업장 이름만 적어도 돼요 (예: 우수 마곡점)")

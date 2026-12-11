@@ -427,6 +427,12 @@ MODES = ["🔍 키워드 분석", "🗺️ 지도로 주변 키워드 (빠름)"]
 mode = st.radio("모드", MODES, horizontal=True, label_visibility="collapsed", key="mode")
 
 
+def use_place(p: dict):
+    """고른 업장의 '이름 + 주소'를 입력칸에 넣고 바로 주변 키워드를 찾는다 (버튼 콜백)"""
+    st.session_state["map_text"] = f"{p['title']}\n{p.get('road_address') or p['address']}"
+    st.session_state["map_autorun"] = True
+
+
 def map_mode():
     """네이버 지도 공유 내용(또는 업장 이름) → 업장 근처에서 검색 많은 키워드. 검색량만 봐서 빠르다."""
     # 📷 지도 사진: 끌어다 놓기 · Ctrl+V 붙여넣기 (st.chat_input 이 둘 다 받는다)
@@ -444,8 +450,10 @@ def map_mode():
                 try:
                     found = _an.places_from_text(OpenApiClient(cid, csec, provider), _ocr.image_text(data))
                     st.session_state["map_found"], st.session_state["map_ocr_err"] = found, None
+                    st.session_state["map_area"] = _an.photo_area(found)
                 except Exception as e:
                     st.session_state["map_found"], st.session_state["map_ocr_err"] = [], str(e)
+                    st.session_state["map_area"] = None
         elif typed:  # 사진 없이 글자만 보냈으면 업장 이름으로 쓴다
             st.session_state["map_text"] = typed
     if st.session_state.get("map_img"):
@@ -458,14 +466,15 @@ def map_mode():
             elif not found:
                 st.info("사진에서 업장 이름을 찾지 못했어요. 업장 이름이 크게 보이게 캡처하거나, 아래 칸에 이름을 직접 적어 주세요.")
             else:
-                pick = st.radio("사진에서 찾은 곳 — 내 업장을 고르세요", range(len(found)),
+                if st.session_state.get("map_area"):
+                    st.caption(f"📍 사진 속 지역: **{st.session_state['map_area']}** — 아래에 업장 이름만 적어도 이 지역에서 찾아요")
+                pick = st.radio("사진에서 찾은 곳 — 내 업장이 있으면 고르세요 (없으면 아래 칸에 이름을 적으세요)", range(len(found)),
                                 format_func=lambda i: f"{found[i]['title']} · {found[i]['category'].split('>')[-1]} · "
                                                       f"{found[i]['address']}", key="map_pick")
 
-                def use_pick(p=found[pick]):
-                    st.session_state["map_text"] = f"{p['title']}\n{p['address']}"
-                st.button("✅ 이 업장으로 입력", on_click=use_pick, type="primary")
+                st.button("✅ 이 업장으로 찾기", on_click=use_place, args=(found[pick],), type="primary")
 
+    go = st.session_state.pop("map_autorun", False)
     with st.form("map_form", border=False):
         text = st.text_area(
             "네이버 지도 공유 내용 또는 업장 이름", height=110, key="map_text",
@@ -477,17 +486,18 @@ def map_mode():
                               format_func=lambda m: f"{m // 1000}km 안")
         minv = c2.number_input("최소 월간 검색량", 0, 1_000_000, 1000, step=500)
         menus = c3.text_input("판매 메뉴 (선택)", placeholder="예: 갈비, 냉면 — 쉼표로 구분")
-        go = st.form_submit_button("🗺️ 주변 키워드 찾기", type="primary")
+        go = st.form_submit_button("🗺️ 주변 키워드 찾기", type="primary") or go
     if go:
         if not text.strip():
             st.warning("지도 공유 내용이나 업장 이름을 넣어 주세요.")
             return
-        opts = (text.strip(), radius, minv, menus_of(menus), _an.NEARBY_VERSION)
+        area = st.session_state.get("map_area") if st.session_state.get("map_img") else None
+        opts = (text.strip(), radius, minv, menus_of(menus), area, _an.NEARBY_VERSION)
         with st.spinner("업장 위치와 주변 키워드 찾는 중… (보통 10~20초)"):
             try:
                 out = cached("nearby", opts, lambda: remembered(_an.discover_nearby(
                     SearchAdClient(ad_key, ad_secret, ad_cid), OpenApiClient(cid, csec, provider),
-                    text.strip(), radius, minv, list(menus_of(menus))),
+                    text.strip(), radius, minv, list(menus_of(menus)), area),
                     lambda v: _st.rows_from_table("지도 주변 키워드", v["name"], v.get("df"),
                                                   region_label(v["region"]) if v.get("region") else None)))
             except Exception as e:
@@ -505,6 +515,15 @@ def map_mode():
                    f"{place['road_address'] or place['address']}")
     elif out.get("local_error"):
         st.warning("네이버 **지역 검색** API를 쓸 수 없어 업장 위치를 찾지 못했어요. 거리 확인 없이 같은 구 기준으로 찾았어요.")
+    elif out.get("suggestions"):
+        sug = out["suggestions"]
+        st.warning(f"‘{out['input']['name']}’과(와) 이름이 똑같은 업장은 없어요. **혹시 아래 중 하나인가요?**")
+        k = st.radio("비슷한 업장", range(len(sug)), key="near_sug", label_visibility="collapsed",
+                     format_func=lambda i: f"{sug[i]['title']} · {sug[i]['category'].split('>')[-1]} · "
+                                           f"{sug[i]['road_address'] or sug[i]['address']}")
+        st.button("✅ 이 업장으로 찾기", on_click=use_place, args=(sug[k],), type="primary", key="near_sug_go")
+        st.caption("목록에 없으면 네이버 지도에 나오는 이름 그대로 적거나, 지도 앱 [공유] → [복사] 내용을 붙여 넣어 주세요.")
+        return
     else:
         st.warning(f"네이버 지도에서 ‘{out['input']['name']}’ 업장을 찾지 못했어요. 지도에 나오는 이름 그대로 넣거나, "
                    "공유 내용을 통째로 붙여 넣어 주세요.")

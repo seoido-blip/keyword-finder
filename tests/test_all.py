@@ -651,6 +651,42 @@ def test_places_from_photo_text():
     assert not any("맛집" == q for q in asked)  # 업종 단어만 있는 줄은 찾지 않는다
 
 
+def test_place_name_typo_and_photo_area():
+    """'다츠이카신사'(실제 이름 '타츠이카 신사점')도 찾고, 사진 후보는 사진 속 동네에 모인 곳만"""
+    def it(title, cat, addr, lat, lon):
+        return {"title": title, "category": cat, "address": addr, "roadAddress": addr,
+                "mapx": str(int(lon * 1e7)), "mapy": str(int(lat * 1e7))}
+    tatsu = it("타츠이카 신사점", "음식점>일식", "서울특별시 강남구 신사동 501", 37.524, 127.022)
+    db = {
+        "강남구다츠이카": [tatsu],  # 끝 두 글자를 떼고 사진 속 지역을 붙이면 나온다
+        "tatsuika": [tatsu],
+        "압구정로데오거리": [it("압구정로데오거리", "거리,골목", "서울특별시 강남구 신사동", 37.527, 127.039)],
+        "신구중학교": [it("신구중학교", "중학교", "서울특별시 강남구 신사동 1", 37.522, 127.026)],
+        "위드어나드": [it("위드어나드", "카페,디저트", "서울특별시 금천구 시흥대로 1", 37.46, 126.90)],
+        "사동행정복지센터": [it("사동행정복지센터", "행정복지센터", "경기도 안산시 상록구 1", 37.29, 126.86)],
+    }
+
+    class S:
+        def get(self, url, params=None, headers=None, timeout=None):
+            return R({"items": db.get(params["query"].replace(" ", "").lower(), [])})
+
+    api = OpenApiClient("i", "c", session=S())
+    place, sug = analyzer.find_place_loose(api, "다츠이카신사", "다츠이카신사", area="강남구")
+    assert place and place["title"] == "타츠이카 신사점" and place["gu"] == "강남구", (place, sug)
+
+    ocr = "위드어나드\n압구정로데오거리\nTATSU IKA\n신구중학교\n사동행정복지센터"
+    found = analyzer.places_from_text(api, ocr)
+    titles = [p["title"] for p in found]
+    assert titles[0] == "타츠이카 신사점", titles  # 음식점이 먼저, 영문 간판도 읽는다
+    assert "위드어나드" not in titles and "사동행정복지센터" not in titles  # 사진 밖 먼 곳은 뺀다
+    assert analyzer.photo_area(found) == "강남구"
+
+    # 비슷한 이름도 없으면 후보만 돌려준다
+    db["없는가게"] = [it("전혀다른식당", "음식점>한식", "서울특별시 강남구 신사동 9", 37.52, 127.02)]
+    place, sug = analyzer.find_place_loose(api, "없는가게", "없는가게")
+    assert place is None and sug[0]["title"] == "전혀다른식당"
+
+
 def test_scoring():
     good = analyzer.recommend_score(39220, 2.19, True)
     bad = analyzer.recommend_score(39220, 300, True)

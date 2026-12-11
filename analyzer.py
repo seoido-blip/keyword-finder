@@ -25,6 +25,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
+from difflib import SequenceMatcher
 from typing import Callable
 
 import pandas as pd
@@ -800,15 +801,56 @@ def find_place(api: OpenApiClient, query: str, name: str) -> dict | None:
         items = api.local_search(name)
     n = _norm(name)
     for it in items:
-        title = _clean(it.get("title"))
-        t = _norm(title)
+        t = _norm(_clean(it.get("title")))
         if n and t and (n in t or t in n):
-            addr = it.get("address") or it.get("roadAddress") or ""
-            pr = parse_region(addr) or {}
-            return {"title": title, "category": it.get("category", ""), "address": addr,
-                    "road_address": it.get("roadAddress", ""), "sido": pr.get("sido"), "gu": pr.get("gu"),
-                    "dong": _dong_of(it.get("address", "")), "link": it.get("link", ""), "coords": _coords(it)}
+            return _place_info(it)
     return None
+
+
+def _place_info(it: dict) -> dict:
+    """지역 검색 결과 한 건 → 업장 정보(업종·주소·구·동네·좌표)"""
+    addr = it.get("address") or it.get("roadAddress") or ""
+    pr = parse_region(addr) or {}
+    return {"title": _clean(it.get("title")), "category": it.get("category", ""), "address": addr,
+            "road_address": it.get("roadAddress", ""), "sido": pr.get("sido"), "gu": pr.get("gu"),
+            "dong": _dong_of(it.get("address", "")), "link": it.get("link", ""), "coords": _coords(it)}
+
+
+def find_place_loose(api: OpenApiClient, query: str, name: str, area: str | None = None) -> tuple[dict | None, list[dict]]:
+    """
+    이름을 조금 다르게 적어도 업장을 찾는다 ('다츠이카신사' → '타츠이카 신사점').
+      ① 그대로 · 사진에서 알아낸 지역(area)을 붙여서 · 끝 1~2글자를 뗀 이름으로 지역 검색
+      ② 이름이 들어 있으면 바로 채택, 아니면 글자가 60% 이상 같은 업장 채택
+    못 찾으면 (None, 비슷한 업장 후보 최대 5곳)
+    """
+    n = _norm(name)
+    qs = [query] + ([f"{area} {name}"] if area else []) + [name]
+    for cut in (1, 2):
+        if len(n) - cut >= 3:
+            qs += ([f"{area} {n[:-cut]}"] if area else []) + [n[:-cut]]
+    items, seen = [], set()
+    for q in dict.fromkeys(qs):
+        try:
+            got = api.local_search(q)
+        except Exception:
+            if not items and q == qs[0]:
+                raise
+            continue
+        for it in got:
+            t = _norm(_clean(it.get("title")))
+            if t and t not in seen:
+                seen.add(t)
+                items.append(it)
+            if n and t and (n in t or t in n):
+                return _place_info(it), []
+    def score(it):
+        t = _norm(_clean(it.get("title")))
+        near = 0.1 if area and _norm(area) in _norm(it.get("address", "") + it.get("roadAddress", "")) else 0
+        return SequenceMatcher(None, n, t).ratio() + near
+    ranked = sorted(items, key=score, reverse=True)
+    if ranked and score(ranked[0]) >= 0.6:
+        return _place_info(ranked[0]), []
+    return None, [_place_info(it) for it in ranked[:5]]
 
 
 def _place_match(api: OpenApiClient, query: str) -> str:
@@ -1266,7 +1308,7 @@ def discover_place(
 #   블로그 글 수를 세지 않고 검색광고 검색량과 지역 검색 좌표만 써서 빠르다 (보통 10~20초).
 # ---------------------------------------------------------------------------
 
-NEARBY_VERSION = 2  # 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
+NEARBY_VERSION = 3  # 계산 방식이 바뀌면 올린다 (화면의 6시간 저장 결과를 새로 계산하게 함)
 _URL = re.compile(r"https?://\S+")
 
 
@@ -1287,10 +1329,17 @@ def parse_map_input(text: str) -> dict:
     return {"name": name, "address": address, "url": url}
 
 
+_PHOTO_LATER = ("아파트", "학교", "거리", "골목", "교통", "지하철", "행정", "주민센터", "충전소", "주유소", "은행", "공원",
+                "주차장", "교회", "병원", "의원", "약국", "관공서")
+
+
 def places_from_text(api: OpenApiClient, text: str, limit: int = 10) -> list[dict]:
     """
     지도 사진에서 읽은 글자(OCR) → 네이버 지역 검색에 실제로 있는 업장·장소만 골라 돌려준다.
-    읽은 글자는 틀린 것이 많아서, 지역 검색 결과 이름과 맞는 줄만 쓴다. 업장이 먼저, 지하철역·교통은 뒤로.
+      - 읽은 글자는 틀린 것이 많아서, 지역 검색 결과 이름과 맞는 줄만 쓴다 ('TATSU IKA' 같은 영문 간판도).
+      - 같은 이름이 다른 동네에도 있어서, 찾은 곳들이 **가장 많이 모인 곳에서 2.5km 안**만 남긴다.
+      - 음식점·카페 같은 업장이 먼저, 아파트·학교·역 같은 곳은 뒤로.
+    결과마다 'gu'(구)가 있어 화면에서 사진 속 지역으로 쓴다.
     """
     lines = [re.sub(r"[^가-힣A-Za-z0-9 ]", " ", ln) for ln in (text or "").splitlines()]
     lines = [re.sub(r"\s+", " ", ln).strip() for ln in lines]
@@ -1298,12 +1347,15 @@ def places_from_text(api: OpenApiClient, text: str, limit: int = 10) -> list[dic
     cands: list[str] = []
     for ln in lines:
         n = _norm(ln)
-        if 2 <= len(n) <= 20 and len(re.findall(r"[가-힣]", n)) >= 2 and not _only_category_words(n) \
+        korean = len(re.findall(r"[가-힣]", n)) >= 2
+        latin = not korean and len(re.findall(r"[a-z]", n)) >= 4
+        if 2 <= len(n) <= 20 and (korean or latin) and not _only_category_words(n) \
                 and not parse_region(ln) and n not in cands:
-            cands.append(n)
+            cands.append(ln if latin else n)  # 영문은 띄어쓰기를 살려 찾는다 (TATSU IKA)
     cands = cands[:30]
 
     def look(c: str) -> dict | None:
+        cn = _norm(c)
         qs = ([f"{_gu_word(hint['gu'])} {c}"] if hint else []) + [c]
         for q in qs:
             try:
@@ -1313,19 +1365,33 @@ def places_from_text(api: OpenApiClient, text: str, limit: int = 10) -> list[dic
             for it in items:
                 t = _clean(it.get("title"))
                 tn = _norm(t)
-                if tn and (c in tn or (tn in c and len(tn) >= 3)):
+                # 영문 간판(TATSU IKA)은 한글 이름과 비교할 수 없어 첫 결과를 쓴다 (먼 곳은 아래에서 걸러짐)
+                if tn and (cn in tn or (tn in cn and len(tn) >= 3) or (c != cn and it is items[0])):
+                    info = _place_info(it)
                     return {"title": t, "category": it.get("category", ""),
-                            "address": it.get("roadAddress") or it.get("address", ""), "read": c}
+                            "address": it.get("roadAddress") or it.get("address", ""), "read": c,
+                            "gu": info["gu"], "coords": info["coords"]}
         return None
 
     with ThreadPoolExecutor(max_workers=6) as ex:
         found = [p for p in ex.map(look, cands) if p]
+    # 가장 많이 모인 곳(다른 곳과 2.5km 안에 있는 수가 가장 많은 곳) 둘레만 남긴다
+    pts = [p for p in found if p.get("coords")]
+    if len(pts) >= 3:
+        center = max(pts, key=lambda p: sum(_dist_m(p["coords"], q["coords"]) <= 2500 for q in pts))["coords"]
+        found = [p for p in found if not p.get("coords") or _dist_m(center, p["coords"]) <= 2500]
     seen, out = set(), []
-    for p in sorted(found, key=lambda p: "교통" in p["category"] or "지하철" in p["category"]):
+    for p in sorted(found, key=lambda p: any(w in p["category"] for w in _PHOTO_LATER)):
         if p["title"] not in seen:
             seen.add(p["title"])
             out.append(p)
     return out[:limit]
+
+
+def photo_area(found: list[dict]) -> str | None:
+    """사진에서 찾은 곳들이 가장 많이 속한 구 ('강남구')"""
+    gus = [p["gu"] for p in found if p.get("gu")]
+    return max(set(gus), key=gus.count) if gus else None
 
 
 def _stations_near(api: OpenApiClient, queries: list[str]) -> list[str]:
@@ -1395,8 +1461,10 @@ def discover_nearby(
     radius_m: int = NEARBY_RADIUS_M,
     min_volume: int = 1000,
     menus: list[str] | None = None,
+    area: str | None = None,
 ) -> dict:
     """
+    area: 지도 사진에서 알아낸 지역('강남구') — 업장 이름만 넣었을 때 같은 이름의 다른 지역 업장을 피한다.
     업장 근처(반경 radius_m)의 동네·역·명소 이름이 들어간 키워드를 월간 검색량 순으로 모은다.
       1) 지역 검색으로 업장 좌표·업종·주소
       2) 주변 장소 후보: 내 동네·동네 이름 역('상인동' → 상인역) + '구·동네 + 업종' 연관 키워드의 동네·명소 + 근처 지하철역
@@ -1411,16 +1479,18 @@ def discover_nearby(
     name = _norm(raw_name) if info["address"] else _norm(r.get("category") or raw_name)
     out: dict = {"input": info, "name": name, "place": None, "local_error": None, "region": None,
                  "spots": [], "rejected": [], "df": pd.DataFrame(), "base": None, "words": [],
-                 "min_volume": min_volume, "version": NEARBY_VERSION}
+                 "min_volume": min_volume, "suggestions": [], "version": NEARBY_VERSION}
     if not name:
         return out
 
     query = f"{r['gu'] or r['sido']} {raw_name}" if info["address"] and r else raw_name
     try:
-        place = find_place(api, query, name)
+        place, out["suggestions"] = find_place_loose(api, query, name, None if info["address"] else area)
     except Exception as e:
         place, out["local_error"] = None, str(e)[:200]
     out["place"] = place
+    if place is None and out["suggestions"]:
+        return out  # 화면에서 '혹시 이 업장인가요?' 로 고르게 한다
     sido = (place or {}).get("sido") or r.get("sido")
     gu = (place or {}).get("gu") or r.get("gu")
     dong = (place or {}).get("dong")

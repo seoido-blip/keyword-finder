@@ -17,6 +17,7 @@
 - `storage.py` — 새로 조회한 결과를 Supabase `kw_results` 표에 쌓는다 (`SUPABASE_URL`/`SUPABASE_KEY`가 있을 때만)
   - 프로젝트: `seoido-blip's Project` (ziltjzkrmltmckeqkohy). 다른 앱 표와 같이 쓰므로 이 앱 표는 `kw_` 로 시작한다.
   - 공개 키(anon)에는 INSERT만 허용. SELECT·수정·삭제는 막혀 있다.
+  - 기록 종류(kind): 기본 정보·황금 키워드·연관 키워드·지역 키워드·업장 키워드·지도 주변 키워드·제목 추천(`rows_from_titles`, keyword=추천 제목, competition='유사율 N%')·상위 글 분석(`rows_from_top`, '(요약)' 한 줄 + 글마다 한 줄, score=순위).
   - `app.py`의 `remembered()`가 `cached()` 안에서 불려서, 6시간 캐시에서 꺼낼 때는 다시 쌓지 않는다.
 
 ## 외부 API와 제약 (중요)

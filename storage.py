@@ -111,3 +111,35 @@ def save(settings: dict, rows: list[dict], wait: bool = False, status: dict | No
     else:
         threading.Thread(target=_post, args=(url, key, rows, status), daemon=True).start()
     return True
+
+
+def rows_from_titles(out: dict) -> list[dict]:
+    """✍️ 제목 추천 결과 → 추천 제목 한 줄씩 (keyword 칸 = 추천 제목, 유사율은 competition 칸과 data 에)"""
+    df = out.get("titles")
+    if df is None or df.empty:
+        return []
+    extra = {"서브 키워드 목록": out.get("subs", []), "많이 쓰인 말": out.get("crowded", []),
+             "비교한 상위 제목 수": len(out.get("competitors", []))}
+    rows = []
+    for rec in json.loads(df.to_json(orient="records", force_ascii=False)):
+        rows.append({"kind": "제목 추천", "seed_keyword": out["keyword"], "keyword": rec.get("추천 제목", ""),
+                     "monthly_volume": None, "monthly_posts": None, "saturation": None,
+                     "competition": f"유사율 {rec.get('유사율(%)')}%", "score": None, "region": None,
+                     "data": _clean({**rec, **extra})})
+    return rows
+
+
+def rows_from_top(out: dict) -> list[dict]:
+    """📰 상위 글 분석 결과 → 요약 한 줄 + 글마다 한 줄 (keyword 칸 = 글 제목)"""
+    df = out.get("df")
+    if df is None or df.empty:
+        return []
+    rows = [{"kind": "상위 글 분석", "seed_keyword": out["keyword"], "keyword": "(요약)", "monthly_volume": None,
+             "monthly_posts": None, "saturation": None, "competition": None, "score": None, "region": None,
+             "data": _clean({"요약": out.get("summary", {}), "공통점": out.get("reasons", []),
+                             "글쓰기 기준": out.get("guide", []), "제목에 함께 쓴 말": out.get("title_words", [])})}]
+    for rec in json.loads(df.to_json(orient="records", force_ascii=False)):
+        rows.append({"kind": "상위 글 분석", "seed_keyword": out["keyword"], "keyword": rec.get("제목", ""),
+                     "monthly_volume": None, "monthly_posts": _num(rec.get("본문 글자 수"), int), "saturation": None,
+                     "competition": None, "score": _num(rec.get("순위"), int), "region": None, "data": rec})
+    return rows

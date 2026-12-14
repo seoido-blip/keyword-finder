@@ -1180,9 +1180,9 @@ with tab7:
     if tgo:
         with st.spinner("상위 노출 제목을 모으고 제목을 만드는 중… (5~10초)"):
             try:
-                st.session_state["title_out"] = cached("titles", topts, lambda: _an.recommend_titles(
+                st.session_state["title_out"] = cached("titles", topts, lambda: remembered(_an.recommend_titles(
                     SearchAdClient(ad_key, ad_secret, ad_cid), OpenApiClient(cid, csec, provider),
-                    detail["keyword"], list(menus_of(sub_text)), list(menus_of(extra_text))))
+                    detail["keyword"], list(menus_of(sub_text)), list(menus_of(extra_text))), _st.rows_from_titles))
                 st.session_state["my_title"] = my_title.strip()
             except Exception as e:
                 st.error(f"오류: {type(e).__name__} {e}")
@@ -1225,8 +1225,9 @@ with tab8:
         with st.spinner("상위 글을 열어 읽는 중… (10~30초)"):
             try:
                 st.session_state["top_out"] = cached("top", (detail["keyword"], top_n, _an.TOP_VERSION),
-                                                     lambda: _an.analyze_top_posts(OpenApiClient(cid, csec, provider),
-                                                                                   detail["keyword"], top_n))
+                                                     lambda: remembered(_an.analyze_top_posts(
+                                                         OpenApiClient(cid, csec, provider), detail["keyword"], top_n),
+                                                         _st.rows_from_top))
             except Exception as e:
                 st.error(f"오류: {type(e).__name__} {e}")
     tp = st.session_state.get("top_out")

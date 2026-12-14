@@ -775,6 +775,18 @@ def test_storage_rows():
     assert rows[0]["monthly_volume"] == 1200 and rows[0]["score"] == 81 and rows[0]["region"] == "대구 동구"
     assert rows[0]["data"]["PC 검색량"] is None  # NaN 은 비워서 보낸다
     assert storage.rows_from_table("황금 키워드", "x", pd.DataFrame()) == []
+    # 제목 추천·상위 글 분석도 기록한다
+    tr = storage.rows_from_titles({"keyword": "대구맛집", "subs": ["성주막창"], "crowded": [("추천", 3)], "competitors": ["a"],
+                                   "titles": pd.DataFrame([{"추천 제목": "대구맛집 성주막창 모임", "유사율(%)": 21.5,
+                                                            "서브 키워드": "성주막창", "글자 수": 12, "가장 비슷한 제목": "a"}])})
+    assert tr[0]["kind"] == "제목 추천" and tr[0]["keyword"] == "대구맛집 성주막창 모임" and tr[0]["competition"] == "유사율 21.5%"
+    assert tr[0]["data"]["서브 키워드 목록"] == ["성주막창"]
+    tp = storage.rows_from_top({"keyword": "대구맛집", "summary": {"글 수": 1}, "reasons": ["r"], "guide": ["g"],
+                                "title_words": [], "df": pd.DataFrame([{"순위": 1, "제목": "대구맛집 막창", "본문 글자 수": 2300,
+                                                                        "지도": True}])})
+    assert [r["keyword"] for r in tp] == ["(요약)", "대구맛집 막창"] and tp[1]["monthly_posts"] == 2300
+    assert tp[0]["data"]["공통점"] == ["r"] and tp[1]["score"] == 1
+    assert storage.rows_from_titles({"keyword": "x", "titles": pd.DataFrame()}) == []
     assert storage.save({}, rows) is False  # 주소·키가 없으면 아무것도 안 한다
     # 화면의 '키 저장'이 .env 의 SUPABASE 줄을 지우면 안 된다
     with tempfile.TemporaryDirectory() as d:

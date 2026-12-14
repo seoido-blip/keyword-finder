@@ -687,6 +687,38 @@ def test_place_name_typo_and_photo_area():
     assert place is None and sug[0]["title"] == "전혀다른식당"
 
 
+def test_title_recommend():
+    """대구맛집 → 메인 키워드 맨 앞 + 서브 키워드, 상위 노출 제목과 덜 겹치는 순"""
+    assert analyzer.title_similarity("대구맛집 막창", "대구 맛집 막창") == 100.0  # 띄어쓰기는 상관없다
+    assert analyzer.title_similarity("대구맛집", "서울카페") == 0.0
+    top = ["대구맛집 추천 베스트 10 내돈내산", "대구맛집 동성로 맛집 추천", "대구맛집 막창 맛집 내돈내산 후기",
+           "대구 맛집 가성비 좋은 곳 추천", "대구맛집 모임 하기 좋은 곳 추천"]
+    vol = {"대구맛집": (5000, 60000), "동성로맛집": (3000, 30000), "대구막창": (2000, 20000),
+           "대구맛집추천": (1000, 9000), "대명동맛집": (300, 2000), "대구날씨": (100, 100)}
+    rel = {"대구맛집": list(vol)}
+    base = FakeNaver(vol, rel, blog_total=lambda q: 100)
+
+    class S(FakeNaver):
+        def get(self, url, params=None, headers=None, timeout=None):
+            if "blog" in url and params.get("display") == 100:
+                return R({"total": 100, "items": [{"title": t, "description": ""} for t in top]})
+            return base.get(url, params, headers, timeout)
+
+    s = S(vol, rel, blog_total=lambda q: 100)
+    ad, api = SearchAdClient("k", "s", "1", session=s), OpenApiClient("i", "c", session=s)
+    out = analyzer.recommend_titles(ad, api, "대구맛집", subs=["성주막창"], extras=["가성비 좋은 곳 추천"])
+    assert out["subs"][0] == "성주막창"  # 직접 넣은 서브 키워드 먼저
+    assert "동성로맛집" in out["subs"] and "대구맛집추천" not in out["subs"]  # 메인을 그대로 품은 말은 빼기
+    assert "대구날씨" not in out["subs"]  # 검색량 적은 말 빼기
+    df = out["titles"]
+    assert 1 <= len(df) <= 10 and all(t.startswith("대구맛집 ") for t in df["추천 제목"])
+    assert (df["서브 키워드"] != "").all()
+    assert "추천" in dict(out["crowded"])  # 다른 제목에 많이 쓰인 말
+    # 다른 블로그 제목을 그대로 따라 한 끝말은 유사율이 높아 뒤로 밀린다
+    copied = analyzer.title_score("대구맛집 가성비 좋은 곳 추천", top)[0]
+    assert df["유사율(%)"].iloc[0] < copied
+
+
 def test_scoring():
     good = analyzer.recommend_score(39220, 2.19, True)
     bad = analyzer.recommend_score(39220, 300, True)

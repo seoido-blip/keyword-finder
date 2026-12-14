@@ -655,8 +655,8 @@ if not detail:
     st.stop()
 
 row = detail["row"]
-tab1, tab2, tab6, tab4, tab5, tab3 = st.tabs(["기본 정보", "🏆 황금 키워드 추천", "🔁 연관 키워드", "📍 지역 키워드",
-                                              "🏪 업장 키워드", "트렌드 분석"])
+tab1, tab2, tab7, tab6, tab4, tab5, tab3 = st.tabs(["기본 정보", "🏆 황금 키워드 추천", "✍️ 제목 추천", "🔁 연관 키워드",
+                                                    "📍 지역 키워드", "🏪 업장 키워드", "트렌드 분석"])
 
 # ---------------------------------------------------------------- 탭1: 기본 정보
 with tab1:
@@ -1163,6 +1163,55 @@ with tab5:
                     "- 구분: 지역+메뉴 · 동네+메뉴 · 주변 명소+메뉴 · 메뉴 연관 · 지역+업종 · 지역+특징 · "
                     "지역+비슷한 업장 특징 · 동네+업종/특징 · 주변 명소 · 연관 키워드 · 업장 이름"
                 )
+
+# ---------------------------------------------------------------- 탭7: 제목 추천
+with tab7:
+    st.markdown(f"#### ✍️ ‘{detail['keyword']}’ 블로그 제목 추천")
+    st.caption("메인 키워드를 맨 앞에 두고 서브 키워드를 넣되, **지금 상위에 보이는 블로그 제목 100개와 덜 겹치게** 만들어요. "
+               "유사율이 0%에 가까울수록 다른 블로그와 다른 제목이에요.")
+    with st.form("title_form", border=False):
+        t1, t2 = st.columns(2)
+        sub_text = t1.text_input("서브 키워드 (선택)", placeholder="예: 성주막창, 대명동맛집 — 비우면 연관 키워드에서 골라요")
+        extra_text = t2.text_input("넣고 싶은 말 (선택)", placeholder="예: 업장 이름, 메뉴, 모임하기 좋은 곳")
+        my_title = st.text_input("내가 생각한 제목 유사율 확인 (선택)", placeholder="예: 대구맛집 성주막창 대명동맛집 모임 하기 좋은곳")
+        tgo = st.form_submit_button("✍️ 제목 추천받기", type="primary")
+    topts = (detail["keyword"], menus_of(sub_text), menus_of(extra_text), _an.TITLE_VERSION)
+    if tgo:
+        with st.spinner("상위 노출 제목을 모으고 제목을 만드는 중… (5~10초)"):
+            try:
+                st.session_state["title_out"] = cached("titles", topts, lambda: _an.recommend_titles(
+                    SearchAdClient(ad_key, ad_secret, ad_cid), OpenApiClient(cid, csec, provider),
+                    detail["keyword"], list(menus_of(sub_text)), list(menus_of(extra_text))))
+                st.session_state["my_title"] = my_title.strip()
+            except Exception as e:
+                st.error(f"오류: {type(e).__name__} {e}")
+    tout = st.session_state.get("title_out")
+    if tout and tout.get("keyword") == detail["keyword"]:
+        comps = tout["competitors"]
+        mine = st.session_state.get("my_title")
+        if mine:
+            sim, who = _an.title_score(mine, comps)
+            lv = "🟢 낮음" if sim < 30 else "🟡 보통" if sim < 60 else "🔴 높음"
+            st.info(f"내 제목 **{mine}** → 유사율 **{sim}%** ({lv})" + (f" · 가장 비슷한 제목: {who}" if who else ""))
+        tdf = tout["titles"]
+        if tdf.empty:
+            st.info("만들 수 있는 제목이 없어요. 서브 키워드나 넣고 싶은 말을 적어 주세요.")
+        else:
+            st.markdown("##### 🏆 추천 제목 (유사율 낮은 순)")
+            st.caption("서브 키워드가 들어간 제목을 먼저 보여 줘요. 표의 제목을 두 번 누르면 복사할 수 있어요.")
+            st.dataframe(tdf, use_container_width=True, hide_index=True,
+                         column_config={"유사율(%)": st.column_config.ProgressColumn(
+                             format="%.1f%%", min_value=0, max_value=100)})
+        if tout.get("subs"):
+            st.caption("쓴 서브 키워드: " + " · ".join(tout["subs"]))
+        if tout.get("crowded"):
+            chips = "".join(f'<span class="kf-chip">{escape(w)}<b>{c}</b></span>' for w, c in tout["crowded"])
+            st.markdown("##### 🚫 다른 블로그 제목에 많이 쓰인 말 (피하면 유사율이 내려가요)")
+            st.markdown(f'<div class="kf-chips">{chips}</div>', unsafe_allow_html=True)
+        with st.expander(f"지금 상위에 보이는 블로그 제목 {len(comps)}개"):
+            st.dataframe(pd.DataFrame({"제목": comps}), use_container_width=True, hide_index=True)
+        st.caption("※ 유사율은 띄어쓰기·기호를 빼고 글자 2개씩 겹치는 정도로 계산한 **추정값**이에요. "
+                   "데이터랩툴즈와 숫자가 똑같지는 않지만, 낮을수록 다른 제목과 덜 겹친다는 점은 같아요.")
 
 # ---------------------------------------------------------------- 탭3: 트렌드
 with tab3:

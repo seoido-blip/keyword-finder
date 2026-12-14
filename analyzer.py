@@ -1949,3 +1949,149 @@ def spacing_probe(api: OpenApiClient, keyword: str) -> list[dict]:
             return list(ex.map(one, qs))
     except Exception:
         return []
+
+
+# ---------------------------------------------------------------------------
+# ✍️ 블로그 제목 추천: 메인 키워드 + 서브 키워드를 넣되, 상위 노출된 다른 블로그 제목과 덜 겹치게
+#   (데이터랩툴즈의 '제목 유사율'과 같은 생각 — 공식은 공개돼 있지 않아 글자 2개씩 겹치는 정도로 추정한다)
+# ---------------------------------------------------------------------------
+
+TITLE_VERSION = 1
+
+# 업종별 제목 끝말 (다른 블로그 제목에 많이 쓰인 말은 자동으로 뒤로 밀린다)
+TITLE_PHRASES = {
+    "맛집": ["모임 하기 좋은 곳", "웨이팅 없이 다녀온 곳", "부모님 모시고 간 곳", "회식 장소로 딱인 곳", "재방문 의사 생긴 곳",
+           "점심 메뉴 고민 끝", "현지인이 아끼는 곳", "가족 외식 장소", "단체석 넓은 곳", "주차 편한 곳",
+           "저녁 한 끼 든든한 곳", "친구랑 수다 떨기 좋은 곳", "메뉴 하나하나 정성 가득", "첫 방문 솔직 기록", "포장도 되는 곳"],
+    "카페": ["조용히 작업하기 좋은 곳", "디저트 맛있는 곳", "사진 잘 나오는 곳", "주차 편한 곳", "창가 자리 예쁜 곳",
+           "케이크 맛집", "대화하기 좋은 곳", "아이랑 가기 좋은 곳", "오래 머물기 좋은 곳", "원두 고르는 재미"],
+    "숙소": ["가족 여행 숙소", "가성비 좋은 숙소", "조식 괜찮은 곳", "뷰가 좋은 숙소", "주차 편한 숙소",
+           "깨끗한 객실 후기", "커플 여행 숙소", "아이랑 묵기 좋은 곳", "체크인부터 체크아웃까지", "위치 좋은 숙소"],
+    "기본": ["직접 써 본 솔직 기록", "고르기 전에 꼭 볼 것", "처음 사는 분께", "한 달 써 본 기록", "실패 없는 선택법",
+           "장단점 정리", "가격 비교 정리", "알아두면 좋은 점", "꼼꼼하게 비교한 기록", "선택 기준 정리"],
+}
+
+
+def _bigrams(s: str) -> list[str]:
+    t = re.sub(r"[^가-힣a-z0-9]", "", _norm(s))
+    return [t[i:i + 2] for i in range(len(t) - 1)]
+
+
+def title_similarity(a: str, b: str) -> float:
+    """두 제목이 얼마나 비슷한지(%) — 띄어쓰기·기호를 빼고 글자 2개씩 묶어 겹치는 비율 (같은 묶음은 개수까지 센다)"""
+    x, y = _bigrams(a), _bigrams(b)
+    if not x or not y:
+        return 0.0
+    from collections import Counter
+    common = sum((Counter(x) & Counter(y)).values())
+    return round(2 * common / (len(x) + len(y)) * 100, 1)
+
+
+def title_score(title: str, others: list[str]) -> tuple[float, str]:
+    """다른 블로그 제목들과의 유사율 — 가장 비슷한 제목과의 값(%)과 그 제목"""
+    best, who = 0.0, ""
+    for o in others:
+        s = title_similarity(title, o)
+        if s > best:
+            best, who = s, o
+    return best, who
+
+
+def _title_kind(keyword: str) -> str:
+    k = _norm(keyword)
+    if any(w in k for w in ("카페", "디저트", "베이커리", "빵집")):
+        return "카페"
+    if any(w in k for w in ("숙소", "펜션", "호텔", "모텔", "게스트하우스", "리조트", "글램핑", "캠핑")):
+        return "숙소"
+    if any(w in k for w in ("맛집", "식당", "밥집", "횟집", "술집")) or any(m in k for m in MENU_VOCAB if len(m) >= 2):
+        return "맛집"
+    return "기본"
+
+
+def recommend_titles(ad: SearchAdClient | None, api: OpenApiClient, keyword: str, subs: list[str] | None = None,
+                     extras: list[str] | None = None, n: int = 10, min_sub_volume: int = 300) -> dict:
+    """
+    메인 키워드(대구맛집)로 상위 노출된 블로그 제목 100개를 모아, 그 제목들과 덜 겹치는 제목을 만든다.
+      - 메인 키워드는 맨 앞, 서브 키워드 1~2개 (직접 넣은 것 먼저, 없으면 검색광고 연관 키워드 중 검색량 많은 것)
+      - 끝말은 업종별 문구 + 직접 넣은 특징(업장 이름·메뉴 …)
+      - 유사율 = 다른 제목 중 가장 비슷한 것과의 비율(%). 낮을수록 좋다
+    """
+    main = keyword.strip()
+    mn = _norm(main)
+    out: dict = {"keyword": main, "titles": pd.DataFrame(), "competitors": [], "subs": [], "crowded": [],
+                 "version": TITLE_VERSION}
+    if not mn:
+        return out
+
+    # 1) 상위 노출 제목 (정확도순 = 지금 상위에 보이는 글)
+    titles = []
+    for q in dict.fromkeys([main, mn]):
+        for it in api.blog_items(q, 100):
+            t = _clean(it.get("title", ""))
+            if t and t not in titles:
+                titles.append(t)
+    out["competitors"] = titles
+
+    # 2) 서브 키워드
+    subs = [s.strip() for s in (subs or []) if s.strip()]
+    if ad is not None and len(subs) < 4:
+        try:
+            rel = ad.keyword_tool([mn])
+        except Exception:
+            rel = []
+        auto = [r["키워드"] for r in sorted(rel, key=lambda r: r["월간 검색량"], reverse=True)
+                if r["월간 검색량"] >= min_sub_volume and mn not in _norm(r["키워드"]) and _norm(r["키워드"]) not in mn]
+        for a in auto:
+            if len(subs) >= 6:
+                break
+            if all(_norm(a) not in _norm(s) and _norm(s) not in _norm(a) for s in subs):
+                subs.append(a)
+    out["subs"] = subs
+
+    # 3) 다른 제목에 많이 쓰인 말 (피하면 유사율이 내려간다)
+    words: dict[str, int] = {}
+    for t in titles:
+        for w in set(re.findall(r"[가-힣A-Za-z0-9]{2,}", t)):
+            if _norm(w) != mn:
+                words[w] = words.get(w, 0) + 1
+    out["crowded"] = sorted(words.items(), key=lambda x: x[1], reverse=True)[:15]
+
+    # 4) 후보 만들기
+    phrases = [e.strip() for e in (extras or []) if e.strip()] + TITLE_PHRASES[_title_kind(main)]
+    cands: dict[str, dict] = {}
+
+    def add(parts: list[str], used: list[str], phrase: str):
+        t = " ".join(p for p in parts if p)
+        if 15 <= len(t) <= 40 and t not in cands:
+            cands[t] = {"used": used, "phrase": phrase}
+
+    for p in phrases:
+        add([main, p], [], p)
+        for i, s1 in enumerate(subs):
+            add([main, s1, p], [s1], p)
+            for s2 in subs[i + 1:]:
+                add([main, s1, s2, p], [s1, s2], p)
+
+    rows = []
+    for t, c in cands.items():
+        sim, who = title_score(t, titles)
+        rows.append({"추천 제목": t, "유사율(%)": sim, "가장 비슷한 제목": who, "서브 키워드": ", ".join(c["used"]),
+                     "글자 수": len(t), "_n": len(c["used"]), "_phrase": c["phrase"]})
+    if not rows:
+        return out
+    df = pd.DataFrame(rows)
+    # 서브 키워드가 1~2개 들어간 제목을 먼저, 그다음 유사율 낮은 순
+    df["_order"] = df["유사율(%)"] - df["_n"].clip(upper=2) * 3
+    df = df.sort_values(["_order", "글자 수"]).reset_index(drop=True)
+    # 같은 끝말·같은 서브 키워드만 반복되지 않게 고른다
+    pick, seen_p, seen_s = [], {}, {}
+    for _, r in df.iterrows():
+        if seen_p.get(r["_phrase"], 0) >= 1 or seen_s.get(r["서브 키워드"], 0) >= 2:
+            continue
+        pick.append(r)
+        seen_p[r["_phrase"]] = seen_p.get(r["_phrase"], 0) + 1
+        seen_s[r["서브 키워드"]] = seen_s.get(r["서브 키워드"], 0) + 1
+        if len(pick) >= n:
+            break
+    out["titles"] = pd.DataFrame(pick)[["추천 제목", "유사율(%)", "서브 키워드", "글자 수", "가장 비슷한 제목"]]
+    return out

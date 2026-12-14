@@ -1172,9 +1172,9 @@ with tab7:
                "유사율이 0%에 가까울수록 다른 블로그와 다른 제목이에요.")
     with st.form("title_form", border=False):
         t1, t2 = st.columns(2)
-        sub_text = t1.text_input("서브 키워드 (선택)", placeholder="예: 성주막창, 대명동맛집 — 비우면 연관 키워드에서 골라요")
+        sub_text = t1.text_input("서브 키워드 (선택)", placeholder="예: 대구맛집, 강남맛집, 비우면 연관 키워드에서 골라요")
         extra_text = t2.text_input("넣고 싶은 말 (선택)", placeholder="예: 업장 이름, 메뉴, 모임하기 좋은 곳")
-        my_title = st.text_input("내가 생각한 제목 유사율 확인 (선택)", placeholder="예: 대구맛집 성주막창 대명동맛집 모임 하기 좋은곳")
+        my_title = st.text_input("내가 생각한 제목 유사율 확인 (선택)", placeholder="예: 대구맛집 동성로맛집 모임 하기 좋은곳")
         tgo = st.form_submit_button("✍️ 제목 추천받기", type="primary")
     topts = (detail["keyword"], menus_of(sub_text), menus_of(extra_text), _an.TITLE_VERSION)
     if tgo:

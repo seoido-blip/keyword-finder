@@ -655,8 +655,9 @@ if not detail:
     st.stop()
 
 row = detail["row"]
-tab1, tab2, tab7, tab6, tab4, tab5, tab3 = st.tabs(["기본 정보", "🏆 황금 키워드 추천", "✍️ 제목 추천", "🔁 연관 키워드",
-                                                    "📍 지역 키워드", "🏪 업장 키워드", "트렌드 분석"])
+tab1, tab2, tab7, tab8, tab6, tab4, tab5, tab3 = st.tabs(["기본 정보", "🏆 황금 키워드 추천", "✍️ 제목 추천",
+                                                          "📰 상위 글 분석", "🔁 연관 키워드", "📍 지역 키워드",
+                                                          "🏪 업장 키워드", "트렌드 분석"])
 
 # ---------------------------------------------------------------- 탭1: 기본 정보
 with tab1:
@@ -1212,6 +1213,53 @@ with tab7:
             st.dataframe(pd.DataFrame({"제목": comps}), use_container_width=True, hide_index=True)
         st.caption("※ 유사율은 띄어쓰기·기호를 빼고 글자 2개씩 겹치는 정도로 계산한 **추정값**이에요. "
                    "데이터랩툴즈와 숫자가 똑같지는 않지만, 낮을수록 다른 제목과 덜 겹친다는 점은 같아요.")
+
+# ---------------------------------------------------------------- 탭8: 상위 글 분석
+with tab8:
+    st.markdown(f"#### 📰 ‘{detail['keyword']}’ 상위 블로그 글 분석")
+    st.caption("지금 상위에 보이는 블로그 글을 직접 열어 **제목과 본문이 어떻게 쓰였는지** 숫자로 비교해요. "
+               "네이버는 순위 기준을 공개하지 않아서, ‘왜 1위인가’를 확정하지는 못하고 **상위 글들의 공통점**을 보여 줘요.")
+    c1, c2 = st.columns([1, 3])
+    top_n = c1.selectbox("분석할 글 수", [5, 10, 15, 20], index=1)
+    if c2.button("📰 상위 글 분석하기", type="primary"):
+        with st.spinner("상위 글을 열어 읽는 중… (10~30초)"):
+            try:
+                st.session_state["top_out"] = cached("top", (detail["keyword"], top_n, _an.TOP_VERSION),
+                                                     lambda: _an.analyze_top_posts(OpenApiClient(cid, csec, provider),
+                                                                                   detail["keyword"], top_n))
+            except Exception as e:
+                st.error(f"오류: {type(e).__name__} {e}")
+    tp = st.session_state.get("top_out")
+    if tp and tp.get("keyword") == detail["keyword"]:
+        tdf, sm = tp["df"], tp["summary"]
+        if tdf.empty:
+            st.info("상위 글을 가져오지 못했어요.")
+        else:
+            m = st.columns(4)
+            m[0].metric("제목 맨 앞에 키워드", f"{sm['제목 맨 앞 키워드']}/{sm['글 수']}개")
+            m[1].metric("본문 글자 수 (중간값)", f"{sm['본문 글자 수(중간값)']:,}자" if "본문 글자 수(중간값)" in sm else "-")
+            m[2].metric("사진 (중간값)", f"{sm['사진 수(중간값)']}장" if "사진 수(중간값)" in sm else "-")
+            m[3].metric("지도 넣은 글", f"{sm['지도 넣은 글']}/{sm['본문 읽은 글']}개" if "지도 넣은 글" in sm else "-")
+            st.markdown("##### 🔍 상위 글들의 공통점")
+            for r in tp["reasons"]:
+                st.markdown(f"- {r}")
+            st.markdown("##### ✅ 내 글을 쓸 때 기준")
+            for g in tp["guide"]:
+                st.markdown(f"- {g}")
+            if tp.get("title_words"):
+                chips = "".join(f'<span class="kf-chip">{escape(w)}<b>{c}</b></span>' for w, c in tp["title_words"])
+                st.markdown("##### 🏷️ 상위 글 제목에 함께 쓴 말 (글 수)")
+                st.markdown(f'<div class="kf-chips">{chips}</div>', unsafe_allow_html=True)
+            st.markdown("##### 📋 글별 자세히")
+            cols = [c for c in ["순위", "제목", "블로그", "작성일", "제목 글자 수", "제목 키워드 위치", "본문 글자 수", "사진 수",
+                                "본문 키워드 수", "첫 부분에 키워드", "소제목 수", "지도", "동영상", "링크", "본문"]
+                    if c in tdf.columns]
+            st.dataframe(tdf[cols], use_container_width=True, hide_index=True,
+                         column_config={"링크": st.column_config.LinkColumn("링크", display_text="글 열기")})
+            if sm.get("본문 읽은 글", 0) < len(tdf):
+                st.caption(f"※ {len(tdf) - sm.get('본문 읽은 글', 0)}개 글은 본문을 열지 못해(네이버 블로그가 아니거나 비공개) 제목만 분석했어요.")
+            st.caption("※ 순서는 네이버 검색 API의 ‘정확도순’이에요. 네이버 검색 화면(인기글·스마트블록)과 조금 다를 수 있어요. "
+                       "블로그 지수·방문자 수·체류 시간처럼 네이버가 공개하지 않는 값은 볼 수 없어요.")
 
 # ---------------------------------------------------------------- 탭3: 트렌드
 with tab3:

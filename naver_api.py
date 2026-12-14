@@ -60,7 +60,7 @@ def clear_cache() -> None:
     _KW_CACHE.clear()
 
 
-_KEEP = ("title", "description", "link", "postdate", "category", "address", "roadAddress", "mapx", "mapy")
+_KEEP = ("title", "description", "link", "postdate", "bloggername", "category", "address", "roadAddress", "mapx", "mapy")
 
 
 def _to_int(value) -> int:
@@ -308,3 +308,28 @@ class OpenApiClient:
             raise RuntimeError(f"검색어 트렌드 API 오류 {r.status_code}: {r.text[:300]}")
         results = r.json().get("results", [])
         return results[0].get("data", []) if results else []
+
+
+# ---------------------------------------------------------------------------
+# 3. 블로그 글 본문 (상위 글 분석용) — 검색 API 에는 본문이 없어서 글 화면(HTML)을 직접 받는다
+# ---------------------------------------------------------------------------
+_POST_CACHE: dict = globals().get("_POST_CACHE", {})
+
+
+def blog_post_html(link: str, session=None) -> str:
+    """'https://blog.naver.com/아이디/글번호' → 본문 HTML (네이버 블로그가 아니면 빈 문자열, 6시간 저장)"""
+    import re
+    m = re.search(r"blog\.naver\.com/([A-Za-z0-9_\-]+)/(\d+)", link or "") or \
+        re.search(r"blogId=([A-Za-z0-9_\-]+).*?logNo=(\d+)", link or "")
+    if not m:
+        return ""
+    url = f"https://blog.naver.com/PostView.naver?blogId={m.group(1)}&logNo={m.group(2)}&redirect=Dlog&widgetTypeCall=true"
+
+    def get():
+        r = (session or requests).get(url, timeout=TIMEOUT, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                          "Chrome/131.0 Safari/537.36", "Referer": "https://blog.naver.com/"})
+        if r.status_code != 200:
+            raise RuntimeError(f"글을 열지 못했어요 ({r.status_code})")
+        return r.text
+    return _remember(_POST_CACHE, url, get, 60)

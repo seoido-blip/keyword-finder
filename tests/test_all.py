@@ -508,7 +508,7 @@ def test_cache_reuses_results():
     class S:
         def get(self, url, params=None, headers=None, timeout=None):
             calls["n"] += 1
-            return R({"total": 123, "items": [{"title": "t", "bloggername": "빼도 되는 칸"}]})
+            return R({"total": 123, "items": [{"title": "t", "bloggerlink": "빼도 되는 칸"}]})
     naver_api.USE_CACHE = True
     naver_api.clear_cache()
     try:
@@ -717,6 +717,45 @@ def test_title_recommend():
     # 다른 블로그 제목을 그대로 따라 한 끝말은 유사율이 높아 뒤로 밀린다
     copied = analyzer.title_score("대구맛집 가성비 좋은 곳 추천", top)[0]
     assert df["유사율(%)"].iloc[0] < copied
+
+
+def test_top_posts_analysis():
+    """대구맛집 상위 글 → 제목 키워드 위치·본문 글자 수·사진·지도·키워드 반복을 세고 공통점을 정리"""
+    def post(words, imgs, map_=True):
+        body = "".join(f'<div class="se-module se-module-image"><img class="se-image-resource" src="x"></div>'
+                       for _ in range(imgs))
+        body += '<div class="se-section-sectionTitle">메뉴</div>'
+        body += "".join(f"<p class=\"se-text-paragraph\">{w}</p>" for w in words)
+        if map_:
+            body += '<div class="se-module se-placesMap">지도</div>'
+        return f'<html><script>var 대구맛집=1;</script><div class="se-main-container">{body}</div>' \
+               f'<div class="post_footer_contents">대구맛집 대구맛집</div></html>'
+    pages = {"https://blog.naver.com/a/1": post(["대구맛집 막창 다녀왔어요", "고기가 맛있어요 " * 50, "대구맛집 추천"], 20),
+             "https://blog.naver.com/b/2": post(["오늘은 막창", "대구 맛집 소개 " * 30], 10, map_=False),
+             "https://blog.naver.com/c/3": ""}
+    today = date.today().strftime("%Y%m%d")
+    items = [{"title": "<b>대구맛집</b> 성주막창 모임", "link": "https://blog.naver.com/a/1", "postdate": today,
+              "bloggername": "먹방일기"},
+             {"title": "동성로 대구 맛집 추천", "link": "https://blog.naver.com/b/2", "postdate": "20200101"},
+             {"title": "막창 후기", "link": "https://blog.naver.com/c/3", "postdate": today}]
+
+    class S:
+        def get(self, url, params=None, headers=None, timeout=None):
+            return R({"total": 3, "items": items})
+
+    api = OpenApiClient("i", "c", session=S())
+    out = analyzer.analyze_top_posts(api, "대구맛집", fetch=lambda link: pages[link])
+    df = out["df"].set_index("순위")
+    assert df.loc[1, "제목 키워드 위치"] == "맨 앞" and df.loc[2, "제목 키워드 위치"] == "중간·뒤"
+    assert df.loc[3, "제목 키워드 위치"] == "없음" and df.loc[3, "본문"] == "못 읽음"
+    assert df.loc[1, "사진 수"] == 20 and bool(df.loc[1, "지도"]) and not df.loc[2, "지도"]
+    assert df.loc[1, "본문 키워드 수"] == 2  # 스크립트·글 아래 영역의 '대구맛집'은 세지 않는다
+    assert df.loc[2, "본문 키워드 수"] == 30  # 띄어 쓴 '대구 맛집'도 센다
+    assert bool(df.loc[1, "첫 부분에 키워드"]) and df.loc[1, "소제목 수"] == 1
+    assert df.loc[1, "블로그"] == "먹방일기"
+    s = out["summary"]
+    assert s["본문 읽은 글"] == 2 and s["제목 맨 앞 키워드"] == 1 and s["최근 3개월 글"] == 2
+    assert out["reasons"] and out["guide"]
 
 
 def test_scoring():

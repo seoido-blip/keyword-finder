@@ -2095,3 +2095,140 @@ def recommend_titles(ad: SearchAdClient | None, api: OpenApiClient, keyword: str
             break
     out["titles"] = pd.DataFrame(pick)[["추천 제목", "유사율(%)", "서브 키워드", "글자 수", "가장 비슷한 제목"]]
     return out
+
+
+# ---------------------------------------------------------------------------
+# 📰 상위 글 분석: 큰 키워드로 상위에 보이는 블로그 글의 제목·본문이 어떻게 쓰였는지 숫자로 비교
+#   (네이버는 순위 기준을 공개하지 않는다 → '왜 1위인가'를 확정하지 않고 상위 글들의 공통점을 보여 준다)
+# ---------------------------------------------------------------------------
+
+TOP_VERSION = 1
+
+
+def parse_post(html: str, keyword: str) -> dict:
+    """블로그 글 HTML → 본문 글자 수·사진·소제목·지도·동영상·링크 수, 본문 키워드 반복 수"""
+    import html as _h
+    if not html:
+        return {}
+    start = next((html.find(m) for m in ("se-main-container", "postViewArea", "post-view") if html.find(m) >= 0), 0)
+    end = min([i for i in (html.find(m, start) for m in ("post_footer_contents", "wrap_postcomment", "post-btn",
+                                                         "area_sympathy")) if i > start] or [len(html)])
+    body = html[start:end]
+    text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", body)
+    text = _h.unescape(re.sub(r"<[^>]+>", " ", text))
+    text = re.sub(r"\s+", " ", text).strip()
+    paras = [p for p in re.split(r"\s{2,}|\n", _h.unescape(re.sub(r"(?i)</p>|<br\s*/?>", "\n", body))) if p.strip()]
+    kn = _norm(keyword)
+    flat = _norm(text)
+    imgs = len(re.findall(r"se-image-resource|se_mediaImage|class=\"se-sticker", body)) - \
+        len(re.findall(r"class=\"se-sticker", body))
+    if imgs <= 0:
+        imgs = len(re.findall(r"<img[^>]+(postfiles|blogfiles|phinf)", body))
+    first = _norm(text[:300])
+    return {
+        "본문 글자 수": len(text.replace(" ", "")),
+        "사진 수": max(imgs, 0),
+        "소제목 수": len(re.findall(r"se-section-sectionTitle|se-quotation", body)),
+        "지도": bool(re.search(r"se-placesMap|se-map|se_map", body)),
+        "동영상": bool(re.search(r"se-video|se_mediaVideo|se-oembed", body)),
+        "링크": len(re.findall(r"se-oglink|se_og", body)),
+        "본문 키워드 수": flat.count(kn) if kn else 0,
+        "첫 부분에 키워드": bool(kn and kn in first),
+        "_paras": len(paras),
+    }
+
+
+def analyze_top_posts(api: OpenApiClient, keyword: str, n: int = 10, fetch=None) -> dict:
+    """
+    키워드로 상위에 보이는 블로그 글 n개(검색 API 정확도순)의 제목과 본문을 분석한다.
+    fetch: 글 링크 → HTML (테스트에서 바꿔 끼운다). 본문을 못 받은 글은 제목만 분석한다.
+    """
+    from naver_api import blog_post_html
+    fetch = fetch or blog_post_html
+    kw = keyword.strip()
+    kn = _norm(kw)
+    items = api.blog_items(kw, n)[:n]
+
+    def one(args):
+        i, it = args
+        title = _clean(it.get("title", ""))
+        tn = _norm(title)
+        pos = tn.find(kn) if kn else -1
+        row = {"순위": i, "제목": title, "블로그": it.get("bloggername", ""),
+               "작성일": (lambda d: f"{d[:4]}-{d[4:6]}-{d[6:]}" if len(d) == 8 else d)(it.get("postdate", "")),
+               "제목 글자 수": len(title),
+               "제목 키워드 위치": "맨 앞" if pos == 0 else "중간·뒤" if pos > 0 else
+               ("띄어서 포함" if all(_norm(w) in tn for w in kw.split()) and " " in kw else "없음"),
+               "링크": it.get("link", ""), "본문": "못 읽음"}
+        try:
+            info = parse_post(fetch(it.get("link", "")), kw)
+        except Exception:
+            info = {}
+        if info and info["본문 글자 수"] > 50:
+            row.update({k: v for k, v in info.items() if not k.startswith("_")})
+            row["본문"] = "읽음"
+        return row
+
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        rows = list(ex.map(one, enumerate(items, 1)))
+    df = pd.DataFrame(rows)
+    out = {"keyword": kw, "df": df, "summary": {}, "reasons": [], "guide": [], "title_words": [],
+           "version": TOP_VERSION}
+    if df.empty:
+        return out
+
+    # 제목에 함께 쓰인 말
+    words: dict[str, int] = {}
+    for t in df["제목"]:
+        for w in set(re.findall(r"[가-힣A-Za-z0-9]{2,}", t)):
+            if _norm(w) != kn and _norm(w) not in kn:
+                words[w] = words.get(w, 0) + 1
+    out["title_words"] = sorted(words.items(), key=lambda x: x[1], reverse=True)[:15]
+
+    total = len(df)
+    front = int((df["제목 키워드 위치"] == "맨 앞").sum())
+    has_kw = int((df["제목 키워드 위치"] != "없음").sum())
+    s = {"글 수": total, "제목 평균 글자 수": round(df["제목 글자 수"].mean()), "제목에 키워드": has_kw,
+         "제목 맨 앞 키워드": front}
+    read = df[df["본문"] == "읽음"] if "본문 글자 수" in df.columns else df.iloc[0:0]
+    s["본문 읽은 글"] = len(read)
+    reasons = [f"제목: {total}개 중 {has_kw}개가 키워드를 넣었고, {front}개는 **맨 앞**에 두었어요. "
+               f"평균 {s['제목 평균 글자 수']}자예요."]
+    guide = [f"제목은 {max(15, s['제목 평균 글자 수'] - 5)}~{s['제목 평균 글자 수'] + 5}자, "
+             f"‘{kw}’를 {'맨 앞에' if front * 2 >= total else '제목 안에'} 넣기"]
+    if out["title_words"]:
+        common = ", ".join(w for w, c in out["title_words"][:5] if c * 3 >= total)
+        if common:
+            reasons.append(f"제목에 함께 많이 쓴 말: {common} → 사람들이 같이 찾는 말이에요 (그대로 쓰면 제목 유사율은 올라가요).")
+    if len(read):
+        med = lambda c: int(read[c].median())  # noqa: E731
+        s.update({"본문 글자 수(중간값)": med("본문 글자 수"), "사진 수(중간값)": med("사진 수"),
+                  "본문 키워드 수(중간값)": med("본문 키워드 수"), "소제목 수(중간값)": med("소제목 수"),
+                  "지도 넣은 글": int(read["지도"].sum()), "동영상 넣은 글": int(read["동영상"].sum()),
+                  "첫 부분에 키워드": int(read["첫 부분에 키워드"].sum())})
+        r = len(read)
+        reasons.append(f"본문: 읽은 {r}개 글의 중간값은 **{s['본문 글자 수(중간값)']:,}자**, 사진 **{s['사진 수(중간값)']}장**, "
+                       f"본문에 키워드 **{s['본문 키워드 수(중간값)']}번**이에요.")
+        if s["지도 넣은 글"] * 2 >= r:
+            reasons.append(f"{r}개 중 {s['지도 넣은 글']}개가 **장소(지도)**를 넣었어요 → 위치 정보가 있는 글을 좋게 보는 것으로 보여요.")
+        if s["첫 부분에 키워드"] * 2 >= r:
+            reasons.append(f"{r}개 중 {s['첫 부분에 키워드']}개가 **글 첫 부분**에 키워드를 썼어요.")
+        if s["동영상 넣은 글"] * 3 >= r:
+            reasons.append(f"{r}개 중 {s['동영상 넣은 글']}개가 동영상을 넣었어요.")
+        guide += [f"본문 {s['본문 글자 수(중간값)']:,}자 안팎 (상위 글 중간값)",
+                  f"사진 {s['사진 수(중간값)']}장 안팎, 직접 찍은 사진으로",
+                  f"본문에 ‘{kw}’ {max(2, s['본문 키워드 수(중간값)'])}번 안팎 — 억지로 반복하지 말고 자연스럽게",
+                  "첫 문단에 키워드와 무엇을 다룬 글인지 쓰기"]
+        if s["지도 넣은 글"] * 2 >= r:
+            guide.append("장소(지도) 넣기")
+        if s["소제목 수(중간값)"] >= 2:
+            guide.append(f"소제목·인용구로 {s['소제목 수(중간값)']}개 정도 나누기")
+    dates = pd.to_datetime(df["작성일"], errors="coerce").dropna()
+    if len(dates):
+        recent = int((dates >= pd.Timestamp(date.today() - timedelta(days=90))).sum())
+        s["최근 3개월 글"] = recent
+        reasons.append(f"작성일: {len(dates)}개 중 {recent}개가 최근 3개월 글이에요"
+                       + (" → 최신 글이 잘 올라오는 키워드예요." if recent * 2 >= len(dates)
+                          else " → 오래된 글도 계속 상위에 있어요. 블로그 자체의 힘(꾸준함·전문성)이 큰 키워드로 보여요."))
+    out["summary"], out["reasons"], out["guide"] = s, reasons, guide
+    return out

@@ -493,7 +493,7 @@ def test_recent_count_same_as_before():
         el = (datetime.now() - datetime.combine(oldest, datetime.min.time())).total_seconds() / 86400
         return int(count * days / max(el, 0.25)), True
 
-    rates = {"a": 0, "b": 1, "c": 3, "d": 10, "e": 33, "f": 60}
+    rates = {"a": 0, "b": 1, "c": 3, "d": 10, "e": 33, "f": 60, "g": 5, "h": 8, "i": 13, "j": 18, "k": 22, "l": 26, "m": 31}
     s = FakeNaver({}, {}, blog_total=lambda q: 999999, recent=rates)
     api = OpenApiClient("i", "c", session=s)
     for q, per_day in rates.items():

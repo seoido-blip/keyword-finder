@@ -389,23 +389,26 @@ def discover(
     first_round = len(rows)
     tokens = split_tokens(query, list(rows))
 
-    # 2단계 확장: 관련성 있는 상위 연관 키워드 5개를 다시 힌트로 넣어 더 넓게 수집
-    if deep:
-        seeds = sorted(
-            (r for r in rows.values() if _norm(r["키워드"]) != q and is_relevant(r["키워드"], tokens, match)),
-            key=lambda r: r["월간 검색량"], reverse=True,
-        )[:5]
-        if seeds:
-            for r in ad.keyword_tool([s["키워드"] for s in seeds]):
+    # 2단계 확장(관련 상위 연관 키워드 5개를 다시 힌트로)과 3단계 비슷한 표현 조회는 서로 기다릴 필요가 없어 동시에 한다
+    seeds = sorted(
+        (r for r in rows.values() if _norm(r["키워드"]) != q and is_relevant(r["키워드"], tokens, match)),
+        key=lambda r: r["월간 검색량"], reverse=True,
+    )[:5] if deep else []
+    vrows: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        deep_job = ex.submit(ad.keyword_tool, [s["키워드"] for s in seeds]) if seeds else None
+        var_job = ex.submit(_lookup, ad, variant_keywords(tokens[0], "".join(tokens[1:])), vrows) if tokens else None
+        if deep_job:
+            for r in deep_job.result():
                 rows.setdefault(r["키워드"], r)
+        if var_job:
+            var_job.result()
 
-    # 3) 비슷한 표현(근처·주변·밥집·식당 …)을 만들어 검색량 조회
+    # 3) 비슷한 표현(근처·주변·밥집·식당 …)
     variants_found: list[dict] = []
     if tokens:
         place = tokens[0]
         cat = "".join(tokens[1:])
-        vrows: dict[str, dict] = {}
-        _lookup(ad, variant_keywords(place, cat), vrows)
         vset = {_norm(v) for v in variant_keywords(place, cat)}
         for k, r in vrows.items():
             if k in vset:

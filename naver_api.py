@@ -261,26 +261,39 @@ class OpenApiClient:
                 oldest = d
             return c, len(items) < 100, oldest
 
-        count, oldest = 0, None
         first = page(0)
         if not first:
             return 0, False
         c, stop, o = scan(first)
-        count, oldest = c, o
         if stop:
-            return count, False
-        p = 1
-        with ThreadPoolExecutor(max_workers=3) as ex:
-            while p < max_pages:
-                batch = list(range(p, min(p + 3, max_pages)))
-                for items in ex.map(page, batch):
-                    if not items:
-                        return count, False
-                    c, stop, o = scan(items)
-                    count, oldest = count + c, o or oldest
-                    if stop:
-                        return count, False
-                p += len(batch)
+            return c, False
+        # 글은 날짜순이라 'N일 안 글로 꽉 찬 쪽'은 앞쪽에만 있다 → 모든 쪽을 다 받지 않고
+        # 띄엄띄엄(3·6·9쪽) 먼저 받아 끝나는 구간을 찾은 뒤 그 구간만 받는다. (쪽 10개 → 4~6개)
+        got: dict[int, tuple[int, bool, date | None]] = {0: (c, stop, o)}
+        last = max_pages - 1
+
+        def fetch(ps: list[int]) -> None:
+            ps = [p for p in ps if p not in got]
+            if not ps:
+                return
+            with ThreadPoolExecutor(max_workers=len(ps)) as ex:
+                for p, items in zip(ps, ex.map(page, ps)):
+                    got[p] = scan(items) if items else (0, True, None)
+
+        probes = sorted({p for p in (3, 6, last) if 0 < p <= last})
+        fetch(probes)
+        prev = 0
+        for p in probes:
+            if got[p][1]:  # 이 쪽에서 끝남 → prev+1 ~ p-1 사이만 더 받는다
+                fetch(list(range(prev + 1, p)))
+                break
+            prev = p
+        count, oldest = 0, None
+        for p in range(max_pages):
+            c, stop, o = got.get(p, (100, False, None))  # 사이의 받지 않은 쪽은 꽉 찬 쪽
+            count, oldest = count + c, o or oldest
+            if stop:
+                return count, False
         # 1,000개를 다 봤는데도 N일 이내 → 발행 속도로 환산 (경과 시간을 소수 일 단위로)
         if oldest is None:
             return count, False

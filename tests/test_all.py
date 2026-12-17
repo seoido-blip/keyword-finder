@@ -501,6 +501,22 @@ def test_recent_count_same_as_before():
     assert api.blog_recent_count("f")[1] is True and api.blog_recent_count("c")[1] is False
 
 
+def test_zero_recent_on_big_keyword_is_error():
+    """누적 글이 많은데 날짜순 조회가 비어 최근 글 0 → '경쟁 없음' 1위가 되지 않게 오류로 뺀다 (제주도펜션 실사용)."""
+    class S:
+        def get(self, url, params=None, headers=None, timeout=None):
+            if params.get("sort") == "date":
+                return R({"total": 913408, "items": []})
+            return R({"total": 913408, "items": []})
+    api = OpenApiClient("i", "c", session=S())
+    df = pd.DataFrame([{"키워드": "제주도펜션", "월간 검색량": 22910, "PC 검색량": 5410, "모바일 검색량": 17500,
+                        "PC 클릭수": 1.0, "모바일 클릭수": 1.0}])
+    out = analyzer.enrich_with_documents(api, df)
+    assert out.loc[0, "오류"], out.to_dict("records")
+    # 띄어쓰기: '제주도항공권' 은 '제주 도항공권' 이 아니라 '제주도 항공권'
+    assert analyzer.space_form("제주도항공권", analyzer.spacing_words("제주 서귀포 맛집", ["제주", "서귀포", "맛집"])) == "제주도 항공권"
+
+
 def test_cache_reuses_results():
     """같은 조회는 한 번만 부른다 (탭마다 다시 조회하지 않게)."""
     calls = {"n": 0}

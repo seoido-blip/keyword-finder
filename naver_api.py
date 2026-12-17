@@ -262,6 +262,8 @@ class OpenApiClient:
             return c, len(items) < 100, oldest
 
         first = page(0)
+        if not first:  # 날짜순 첫 쪽이 비면 한 번 더 (저장해 둔 빈 결과는 쓰지 않음)
+            first = self._search_raw("blog", query, display=100, start=1, sort="date").get("items", [])
         if not first:
             return 0, False
         c, stop, o = scan(first)

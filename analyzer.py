@@ -61,6 +61,9 @@ def expand_keywords(ad: SearchAdClient, seeds: list[str]) -> pd.DataFrame:
     return df.drop_duplicates("키워드").reset_index(drop=True)
 
 
+# 누적 블로그 글이 이만큼 넘는데 최근 30일 글이 0이면 조회가 잘못된 것으로 본다
+SUSPECT_TOTAL = 3000
+
 SAT_EMOJI = {"매우 낮음": "🟢", "낮음": "🟢", "보통": "🟡", "높음": "🟠", "매우 높음": "🔴"}
 
 
@@ -90,6 +93,9 @@ def enrich_with_documents(
                 out["카페 누적 발행량"] = api.cafe_total(kw)
             if count_recent:
                 n, est = api.blog_recent_count(kw)
+                if n == 0 and (out["블로그 누적 발행량"] or 0) >= SUSPECT_TOTAL:
+                    # 누적 글이 많은데 최근 30일 글이 0 → 날짜순 조회가 비어서 온 것 (0으로 두면 '경쟁 없음' 1위가 됨)
+                    raise RuntimeError("최근 30일 글 수를 세지 못함")
                 out["월 블로그 발행"], out["추정"] = n, est
         except Exception as e:  # 한 키워드 실패해도 계속
             out["오류"] = str(e)[:120]
@@ -1800,7 +1806,7 @@ def discover_similar(
 # 띄어쓰기 비교: '맥허그미' 와 '맥 허그미' 중 블로그 글이 적은(경쟁이 덜한) 쪽을 알려 준다
 # 네이버 광고 검색량은 띄어쓰기를 구분하지 않으므로 같고, 블로그 글 수만 달라진다.
 # ---------------------------------------------------------------------------
-SPACING_VERSION = 4   # 띄어쓰기 비교 방식이 바뀌면 올린다 (6시간 저장 결과를 새로 계산하게 함)
+SPACING_VERSION = 5   # 띄어쓰기 비교 방식이 바뀌면 올린다 (6시간 저장 결과를 새로 계산하게 함)
 SPACING_GAP = 0.8     # 한쪽 글이 다른 쪽의 80% 미만이면 그쪽이 낫다고 본다 (그 사이는 '비슷함')
 SPACING_LIMIT = 20    # 추천 순 상위 몇 개까지 띄어 쓴 형태를 확인할지 (API 호출 절약)
 SPACING_FORMS = 3     # 키워드 하나에 비교해 볼 띄어쓰기 형태 수
@@ -1840,7 +1846,7 @@ def spacing_words(query: str, tokens: list[str] | None = None) -> list[str]:
     from region import REGIONS
     common = (CATEGORY_WORDS | set(TOPIC_VOCAB) | MENU_VOCAB | set(LOCATION_MODIFIERS) | set(SUFFIX_MODIFIERS)
               | set(SIMILAR_HINT_SUFFIXES) | set(BRAND_SUFFIXES) | {"제작", "업체", "가격", "할인", "판매"})
-    places = set(SIDO_ALIASES) | {_short(g) for gs in REGIONS.values() for g in gs} | {_gu_word(g) for gs in REGIONS.values() for g in gs}
+    places = set(SIDO_ALIASES) | {a for al in SIDO_ALIASES.values() for a in al} | {_short(g) for gs in REGIONS.values() for g in gs} | {_gu_word(g) for gs in REGIONS.values() for g in gs}
     words = [t for t in (tokens or []) + query.split() if t]
     return words + [w for w in common | places if len(w) >= 2]
 
@@ -1890,6 +1896,8 @@ def check_spacing(api: OpenApiClient, df: pd.DataFrame, words, limit: int = SPAC
             if not recent:
                 return total
             n, _ = api.blog_recent_count(s)
+            if n == 0 and total >= SUSPECT_TOTAL:
+                return None  # 세지 못한 형태는 비교에서 뺀다 ('제주 도항공권' 0개 오판)
             return min(n, total)
         except Exception:
             return None

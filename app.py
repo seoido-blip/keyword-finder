@@ -391,6 +391,10 @@ def place_opts(k: str, menus: tuple) -> tuple:
     return (k, min_volume, max_keywords, count_recent, menus, _an.PLACE_VERSION)
 
 
+def ind_opts(k: str, svcs: tuple) -> tuple:
+    return (k, svcs, _an.INDUSTRY_VERSION)
+
+
 def start_jobs(kw: str, qkind: str) -> dict:
     """
     검색 한 번에 필요한 탭 분석(황금·비슷한·지역·업장)을 동시에 시작한다.
@@ -414,6 +418,8 @@ def start_jobs(kw: str, qkind: str) -> dict:
                                                            count_recent))
     if qkind == "place":
         menus = menus_of(st.session_state.get("place_menus", ""))
+        svcs = menus_of(st.session_state.get("ind_svcs", ""))
+        go("industry", ind_opts(kw, svcs), lambda: _an.discover_industry(*clients(), kw, 100, list(svcs)))
         go("place", place_opts(kw, menus), lambda: discover_place(*clients(), kw, min(min_volume, 30), max_keywords,
                                                                    count_recent, menus=list(menus)))
     return jobs
@@ -1007,6 +1013,81 @@ with tab4:
 
 # ---------------------------------------------------------------- 탭5: 업장 키워드
 with tab5:
+    st.markdown("### 🔥 이 업종에서 내 지역 사람들이 많이 찾는 키워드")
+    st.caption("업장의 업종(속눈썹·왁싱·네일 …)과 위치를 알아내서 ‘대구속눈썹연장’, ‘수성구왁싱’처럼 "
+               "**지역 + 서비스** 키워드 중 검색량이 많은 것을 찾아요. 블로그 글 수는 세지 않아 빨라요 (10~20초).")
+    svc_text = st.text_input("💅 서비스 (선택)", key="ind_svcs",
+                             placeholder="예: 속눈썹연장, 왁싱, 젤네일 — 쉼표로 구분. 비워 두면 업종에 맞춰 자동으로 골라요")
+    iopts = ind_opts(detail["keyword"], menus_of(svc_text))
+    ifresh = st.session_state.get("ind_out") is not None and st.session_state.get("ind_opts") == iopts
+    if not ifresh:
+        if st.button("🔥 업종 인기 키워드 찾기", type="primary", key="ind_go") or st.session_state.get("run_place"):
+            try:
+                pre = take_job("industry", iopts, "업종 인기 키워드 찾는 중…")
+                with st.spinner("업종 인기 키워드 찾는 중…"):
+                    iout = cached("industry", iopts, lambda: remembered(pre[0] if pre else _an.discover_industry(
+                        SearchAdClient(ad_key, ad_secret, ad_cid), OpenApiClient(cid, csec, provider),
+                        detail["keyword"], 100, list(menus_of(svc_text))),
+                        lambda v: _st.rows_from_table("업종 인기 키워드", detail["keyword"], v.get("df"),
+                                                      region_label(v["region"]) if v.get("region") else None)))
+            except Exception as e:
+                st.error(f"오류: {type(e).__name__} {e}")
+                iout = None
+            if iout is not None:
+                st.session_state["ind_out"], st.session_state["ind_opts"] = iout, iopts
+                st.session_state.pop("ind_sat", None)
+                ifresh = True
+    iout = st.session_state.get("ind_out")
+    if ifresh and iout is not None:
+        ip, ireg = iout.get("place"), iout.get("region")
+        if ip:
+            st.success(f"🏪 **{ip['title']}** · {ip['category'] or '업종 정보 없음'} · {ip['road_address'] or ip['address']}")
+        elif iout.get("suggestions"):
+            st.warning("이 이름의 업장을 정확히 찾지 못했어요. 혹시 이 중에 있나요? 이름을 그대로 검색창에 넣어 주세요: "
+                       + ", ".join(f"**{x['title']}**({x.get('address', '')[:15]})" for x in iout["suggestions"]))
+        if not ireg:
+            st.info("업장 위치를 알 수 없어요. ‘대구 로랑뷰티’처럼 **지역 + 업장 이름**으로 검색해 주세요.")
+        else:
+            where = " ".join(x for x in [ireg["sido"], ireg["gu"], ireg.get("dong")] if x)
+            groups = iout.get("groups") or []
+            st.caption(f"📍 위치: **{where}** · 업종: " + (" · ".join(f"**{g}**" + (f"(후기 {n}개)" if n else "")
+                                                               for g, n in groups) or "알 수 없음"))
+            idf = iout["df"]
+            if idf.empty:
+                st.info("검색량 100 이상인 업종 키워드를 찾지 못했어요. 위 **💅 서비스** 칸에 하는 서비스를 직접 넣어 보세요.")
+            else:
+                st.caption(f"찾은 키워드 {len(idf)}개 (검색량 100 이상, 다른 시·도 이름이 붙은 것은 뺐어요)")
+                top = idf.head(15)
+                st.bar_chart(top.set_index("키워드")[["월간 검색량"]], height=360, horizontal=True)
+                icols = ["키워드", "월간 검색량", "PC 검색량", "모바일 검색량", "분야", "지역 단위", "광고 경쟁"]
+                st.dataframe(idf[[c for c in icols if c in idf.columns]], use_container_width=True, hide_index=True,
+                             height=360, column_config={"월간 검색량": st.column_config.NumberColumn(format="%d")})
+                for g in idf["분야"].unique():
+                    one = idf[idf["분야"] == g]
+                    with st.expander(f"{g} 키워드 {len(one)}개"):
+                        st.dataframe(one[[c for c in icols if c in one.columns]], use_container_width=True,
+                                     hide_index=True)
+                buf = io.BytesIO()
+                idf[[c for c in icols if c in idf.columns]].to_excel(buf, index=False, sheet_name="업종키워드")
+                st.download_button("⬇️ 업종 인기 키워드 엑셀", buf.getvalue(), f"{detail['keyword']}_업종키워드.xlsx",
+                                   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                n = min(20, len(idf))
+                if st.session_state.get("ind_sat") is None:
+                    if st.button(f"📝 상위 {n}개 경쟁도 확인 (블로그 글 수 세기, 30초~1분)", key="ind_sat_go"):
+                        bar = st.progress(0.0, text="블로그 글 수 세는 중…")
+                        st.session_state["ind_sat"] = cached("ind_sat", (tuple(idf["키워드"].head(n)), n),
+                                                             lambda: _an.nearby_saturation(
+                            OpenApiClient(cid, csec, provider), idf, n,
+                            progress=lambda d, t: bar.progress(d / t, text=f"블로그 글 수 세는 중… {d}/{t}")))
+                        bar.empty()
+                        st.rerun()
+                else:
+                    isat = st.session_state["ind_sat"]
+                    st.caption("**찾는 사람은 많은데 글은 적은** 순서 · 모든 숫자는 한 달 기준")
+                    st.markdown(rec_cards(isat.head(12).to_dict("records")), unsafe_allow_html=True)
+        st.caption("※ 업종별 서비스 단어는 미리 정해 둔 목록(속눈썹·반영구·왁싱·네일·피부관리·마사지·헤어·운동·병원 등)에서 골라요.")
+    st.divider()
+
     menu_text = st.text_input("🍝 판매 메뉴 (선택)", key="place_menus",
                               placeholder="예: 파스타, 스테이크, 리조또 — 쉼표로 구분. 비워 두면 후기에서 자동으로 찾아요")
     user_menus = menus_of(menu_text)

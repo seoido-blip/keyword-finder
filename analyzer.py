@@ -31,7 +31,7 @@ from typing import Callable
 import pandas as pd
 
 from naver_api import OpenApiClient, SearchAdClient
-from region import (GENERIC, SIDO_ALIASES, _other_region_names, _short, extract_neighborhoods, keyword_forms, parse_region, region_label,
+from region import (GU_OWNERS, GENERIC, SIDO_ALIASES, _other_region_names, _short, extract_neighborhoods, keyword_forms, parse_region, region_label,
                     sibling_keywords)
 
 
@@ -1309,6 +1309,155 @@ def discover_place(
     df["추천점수"] = [recommend_score(v, s, count_recent) for v, s in zip(df["월간 검색량"], df["포화지수(%)"])]
     out["df"] = check_spacing(api, df.sort_values("추천점수", ascending=False).reset_index(drop=True),
                               spacing_words(query))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 🔥 업종 인기 키워드: 업장 이름 → 그 업종에서 내 지역 사람들이 많이 검색하는 키워드
+#   ('대구로랑뷰티본점' → 대구속눈썹연장·대구왁싱·수성구네일 …). 블로그 글 수를 세지 않아 빠르다.
+# ---------------------------------------------------------------------------
+
+INDUSTRY_VERSION = 1
+# (업종 이름, 이 말이 업종·업장 이름에 있으면 해당, 사람들이 지역과 함께 검색하는 서비스 단어)
+INDUSTRY_GROUPS = [
+    ("속눈썹", ("속눈썹", "래쉬", "뷰티", "아이래쉬"),
+     ["속눈썹연장", "속눈썹펌", "래쉬리프트", "속눈썹", "속눈썹샵", "남자속눈썹펌"]),
+    ("반영구·눈썹", ("반영구", "눈썹문신", "아트메이크업", "뷰티", "타투"),
+     ["반영구", "눈썹문신", "반영구눈썹", "남자눈썹문신", "아이라인문신", "입술문신", "헤어라인문신", "두피문신", "눈썹왁싱"]),
+    ("왁싱", ("왁싱", "제모", "뷰티"),
+     ["왁싱", "왁싱샵", "브라질리언왁싱", "남자왁싱", "여자왁싱", "겨드랑이왁싱", "제모"]),
+    ("네일", ("네일", "뷰티", "패디"),
+     ["네일", "네일샵", "젤네일", "네일아트", "패디큐어", "손톱케어", "발각질", "내성발톱"]),
+    ("피부관리", ("피부", "에스테틱", "뷰티", "관리실", "스킨"),
+     ["피부관리", "피부관리실", "여드름관리", "모공관리", "에스테틱", "아쿠아필", "리프팅", "얼굴축소", "경락", "다이어트관리"]),
+    ("마사지", ("마사지", "스웨디시", "타이", "스파", "경락", "테라피"),
+     ["마사지", "타이마사지", "스파", "발마사지", "스웨디시", "커플마사지", "아로마마사지", "경락마사지"]),
+    ("헤어", ("미용실", "헤어", "미용", "살롱", "바버"),
+     ["미용실", "헤어샵", "남자미용실", "펌", "남자펌", "염색", "탈색", "매직", "두피관리", "커트", "바버샵", "다운펌"]),
+    ("메이크업", ("메이크업",), ["메이크업", "웨딩메이크업", "헤어메이크업", "메이크업샵"]),
+    ("운동", ("필라테스", "요가", "헬스", "피트니스", "PT", "체육", "짐"),
+     ["필라테스", "요가", "헬스장", "PT", "개인PT", "크로스핏", "바디프로필", "다이어트"]),
+    ("피부과", ("피부과",), ["피부과", "레이저토닝", "보톡스", "필러", "리프팅", "여드름치료", "점빼기", "제모"]),
+    ("성형", ("성형",), ["성형외과", "쌍꺼풀", "코성형", "눈성형", "지방흡입", "안면윤곽"]),
+    ("치과", ("치과",), ["치과", "임플란트", "치아교정", "치아미백", "사랑니발치", "라미네이트"]),
+    ("한의원", ("한의원",), ["한의원", "다이어트한약", "추나", "교통사고한의원", "침"]),
+    ("사진", ("사진", "스튜디오", "포토"), ["사진관", "프로필사진", "증명사진", "가족사진", "바디프로필", "셀프사진관"]),
+    ("반려동물", ("애견", "반려", "펫", "동물"), ["애견미용", "애견호텔", "애견카페", "동물병원", "고양이호텔"]),
+]
+
+
+def _industry_groups(text: str, docs: list[str]) -> list[tuple[str, list[str], int]]:
+    """업종·업장 이름(text)과 후기 글(docs)로 이 업장이 속한 업종들을 고른다 → [(업종, 서비스 단어, 후기에 나온 글 수)]"""
+    t = _norm(text)
+    nd = [_norm(d) for d in docs]
+    hit = []
+    for label, keys, services in INDUSTRY_GROUPS:
+        by_name = any(_norm(k) in t for k in keys)
+        n_docs = sum(1 for d in nd if any(_norm(w) in d for w in services + [label]))
+        if by_name or n_docs >= max(3, len(nd) // 10):
+            hit.append((label, services, n_docs, by_name))
+    # 업종 이름에 직접 나온 것('속눈썹'·'네일')이 있으면 '뷰티'처럼 넓은 말로만 걸린 업종은 후기에 나올 때만 남긴다
+    direct = [h for h in hit if any(_norm(k) in t for k in h_keys(h[0]) if k not in ("뷰티", "미용"))]
+    if direct:
+        hit = [h for h in hit if h in direct or h[2] >= 3]
+    hit.sort(key=lambda h: h[2], reverse=True)
+    return [(label, services, n) for label, services, n, _ in hit]
+
+
+def h_keys(label: str) -> tuple:
+    return next(keys for lb, keys, _ in INDUSTRY_GROUPS if lb == label)
+
+
+def discover_industry(ad: SearchAdClient, api: OpenApiClient, query: str, min_volume: int = 100,
+                      services: list[str] | None = None) -> dict:
+    """
+    업장 이름 → 업종(속눈썹·왁싱·네일 …)과 위치(시·도·구·동네)를 알아낸 뒤,
+    '지역 + 서비스' 형태와 그 연관 키워드 중 검색량이 많은 것을 모은다.
+    services: 화면에서 직접 넣은 서비스 단어 (먼저 쓴다)
+    """
+    r = parse_region(query)
+    name = _norm(r["category"]) if r and r["category"] else _norm(query)
+    out: dict = {"query": query, "name": name, "place": None, "suggestions": [], "local_error": None,
+                 "region": None, "groups": [], "services": [], "df": pd.DataFrame(), "info": {},
+                 "version": INDUSTRY_VERSION}
+    if not name:
+        return out
+    try:
+        place, out["suggestions"] = find_place_loose(api, query, name, (r or {}).get("sido"))
+    except Exception as e:
+        place, out["local_error"] = None, str(e)[:200]
+    out["place"] = place
+    sido = (r or {}).get("sido") or (place or {}).get("sido")
+    gu = (r or {}).get("gu") or ((place or {}).get("gu") if (place or {}).get("sido") == sido else None)
+    dong = (place or {}).get("dong")
+    if dong and (dong in GENERIC or len(dong) < 2):
+        dong = None
+    if not sido:
+        return out
+    out["region"] = {"sido": sido, "gu": gu, "dong": dong}
+
+    try:
+        docs = place_docs(api, (place or {}).get("title") and _norm(_clean(place["title"])) or name)
+    except Exception:
+        docs = []
+    groups = _industry_groups(f"{(place or {}).get('category', '')} {name}", docs)
+    out["groups"] = [(label, n) for label, _, n in groups]
+
+    user = [_norm(x) for x in (services or []) if _norm(x)]
+    svc_group: dict[str, str] = {u: "직접 입력" for u in user}
+    for label, svcs, _ in groups:
+        for w in svcs:
+            svc_group.setdefault(_norm(w), label)
+    if not groups and not user:  # 아는 업종이 아니면 업종 이름(맛집·카페 …)으로
+        for w in place_category_words((place or {}).get("category", ""))[:3]:
+            svc_group.setdefault(_norm(w), "업종")
+    svcs = list(svc_group)
+    out["services"] = svcs
+    if not svcs:
+        return out
+
+    # 지역 이름 (키워드에 이 중 하나가 있어야 '내 지역' 키워드)
+    gw = _gu_word(gu) if gu else ""
+    levels: list[tuple[str, str]] = [(a, "시·도") for a in SIDO_ALIASES.get(sido, [sido])] + [(sido, "시·도")]
+    if gu:
+        levels += [(gu, "구·군"), (gw, "구·군")]
+        if gu.endswith(("구", "군", "시")) and len(gu) >= 3 and len(GU_OWNERS.get(gu, [])) == 1:
+            levels.append((gu[:-1], "구·군"))
+    if dong:
+        levels.append((dong, "동네"))
+        if dong.endswith("동") and len(dong) >= 3:
+            levels.append((dong[:-1], "동네"))
+    levels = sorted({(_norm(n), lv) for n, lv in levels if len(_norm(n)) >= 2}, key=lambda x: len(x[0]), reverse=True)
+    loc_names = [n for n, _ in levels]
+
+    hints: list[str] = []
+    for i, w in enumerate(svcs[:40]):
+        forms = [f"{sido}{w}"] + (keyword_forms(sido, gu, w) if gu else [])
+        if dong and i < 12:
+            forms.append(f"{dong}{w}")
+        hints += forms
+    hints = list(dict.fromkeys(_norm(h) for h in hints))
+    rows: dict[str, dict] = {}
+    _lookup(ad, hints, rows)
+
+    vocab = sorted(set(svcs) | {_norm(k) for label, _, _ in groups for k in h_keys(label)} - {"뷰티"},
+                   key=len, reverse=True)
+    others = _other_region_names_safe(sido, "", loc_names)
+    picked = []
+    for k, row in rows.items():
+        if row["월간 검색량"] < min_volume or (name and name in k):
+            continue
+        loc = next(((n, lv) for n, lv in levels if n in k), None)
+        w = next((v for v in vocab if v in k), None)
+        if not loc or not w or any(_norm(o) in k for o in others if _norm(o) not in loc[0]):
+            continue
+        field = svc_group.get(w) or next((label for label, svs, _ in groups
+                                          if w in {_norm(x) for x in svs} | {_norm(x) for x in h_keys(label)}), "업종")
+        picked.append({**row, "분야": field, "서비스": w, "지역 단위": loc[1]})
+    out["info"] = {"hints": len(hints), "collected": len(rows), "picked": len(picked), "docs": len(docs)}
+    if picked:
+        df = pd.DataFrame(picked).drop_duplicates("키워드").sort_values("월간 검색량", ascending=False)
+        out["df"] = df.reset_index(drop=True)
     return out
 
 

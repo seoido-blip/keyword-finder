@@ -517,6 +517,44 @@ def test_zero_recent_on_big_keyword_is_error():
     assert analyzer.space_form("제주도항공권", analyzer.spacing_words("제주 서귀포 맛집", ["제주", "서귀포", "맛집"])) == "제주도 항공권"
 
 
+def test_industry_keywords_from_place():
+    """'대구로랑뷰티본점' → 업종(속눈썹·왁싱)과 위치로 '대구속눈썹연장'·'대구왁싱' 같은 검색 많은 키워드 (블로그 글 수는 세지 않음)."""
+    vols = {"대구속눈썹연장": 9000, "대구왁싱": 7000, "수성구속눈썹": 1200, "범어동왁싱": 300, "대구네일": 20000,
+            "부산왁싱": 9999, "대구로랑뷰티": 500, "대구맛집": 90000, "대구속눈썹펌": 4000, "대구브라질리언왁싱": 2500}
+
+    class Ad:
+        def keyword_tool(self, hints):
+            out = []
+            for h in hints:
+                out.append({"키워드": h, "월간 검색량": vols.get(h, 5), "PC 검색량": 1, "모바일 검색량": 1})
+            if any("왁싱" in h for h in hints):  # 연관 키워드로 들어오는 것들
+                out += [{"키워드": k, "월간 검색량": v, "PC 검색량": 1, "모바일 검색량": 1} for k, v in vols.items()]
+            return out
+
+    class Api:
+        def local_search(self, q, display=5):
+            return [{"title": "로랑뷰티 본점", "category": "미용>속눈썹", "address": "대구광역시 수성구 범어동 1-2",
+                     "roadAddress": "대구광역시 수성구 달구벌대로 1"}]
+
+        def blog_items(self, q, n=100):
+            return [{"title": f"로랑뷰티 본점 후기 {i}", "description": "브라질리언 왁싱 하고 속눈썹연장도 했어요"}
+                    for i in range(10)]
+
+    out = analyzer.discover_industry(Ad(), Api(), "대구로랑뷰티본점", min_volume=100)
+    assert out["place"]["title"] == "로랑뷰티 본점" and out["region"]["gu"] == "수성구", out["region"]
+    labels = [g for g, _ in out["groups"]]
+    assert "속눈썹" in labels and "왁싱" in labels, labels      # 업종 이름 + 후기
+    assert "헤어" not in labels, labels                         # '미용'만으로는 미용실로 보지 않는다
+    ks = out["df"]["키워드"].tolist()
+    for k in ("대구속눈썹연장", "대구왁싱", "수성구속눈썹", "범어동왁싱", "대구브라질리언왁싱"):
+        assert k in ks, (k, ks)
+    assert "부산왁싱" not in ks and "대구맛집" not in ks and "대구로랑뷰티" not in ks, ks
+    assert ks[0] == "대구속눈썹연장"  # 검색량 순 (네일은 후기에 없어 업종으로 안 봄)
+    assert "대구네일" not in ks
+    row = out["df"].set_index("키워드").loc["범어동왁싱"]
+    assert row["지역 단위"] == "동네" and row["분야"] == "왁싱"
+
+
 def test_cache_reuses_results():
     """같은 조회는 한 번만 부른다 (탭마다 다시 조회하지 않게)."""
     calls = {"n": 0}

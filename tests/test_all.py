@@ -519,8 +519,8 @@ def test_zero_recent_on_big_keyword_is_error():
 
 def test_industry_keywords_from_place():
     """'대구로랑뷰티본점' → 업종(속눈썹·왁싱)과 위치로 '대구속눈썹연장'·'대구왁싱' 같은 검색 많은 키워드 (블로그 글 수는 세지 않음)."""
-    vols = {"대구속눈썹연장": 9000, "대구왁싱": 7000, "수성구속눈썹": 1200, "범어동왁싱": 300, "대구네일": 20000,
-            "부산왁싱": 9999, "대구로랑뷰티": 500, "대구맛집": 90000, "대구속눈썹펌": 4000, "대구브라질리언왁싱": 2500}
+    vols = {"대구속눈썹연장": 9000, "대구왁싱": 7000, "서구속눈썹": 1200, "평리동왁싱": 300, "대구네일": 20000,
+            "부산왁싱": 9999, "대구로랑뷰티": 500, "대구맛집": 90000, "대구속눈썹펌": 4000, "대구브라질리언왁싱": 2500, "달서구속눈썹": 999}
 
     class Ad:
         def keyword_tool(self, hints):
@@ -533,25 +533,26 @@ def test_industry_keywords_from_place():
 
     class Api:
         def local_search(self, q, display=5):
-            return [{"title": "로랑뷰티 본점", "category": "미용>속눈썹", "address": "대구광역시 수성구 범어동 1-2",
-                     "roadAddress": "대구광역시 수성구 달구벌대로 1"}]
+            return [{"title": "로랑뷰티 본점", "category": "미용>속눈썹", "address": "대구광역시 서구 평리동 1-2",
+                     "roadAddress": "대구광역시 서구 국채보상로 1"}]
 
         def blog_items(self, q, n=100):
             return [{"title": f"로랑뷰티 본점 후기 {i}", "description": "브라질리언 왁싱 하고 속눈썹연장도 했어요"}
                     for i in range(10)]
 
     out = analyzer.discover_industry(Ad(), Api(), "대구로랑뷰티본점", min_volume=100)
-    assert out["place"]["title"] == "로랑뷰티 본점" and out["region"]["gu"] == "수성구", out["region"]
+    assert out["place"]["title"] == "로랑뷰티 본점" and out["region"]["gu"] == "서구", out["region"]
     labels = [g for g, _ in out["groups"]]
     assert "속눈썹" in labels and "왁싱" in labels, labels      # 업종 이름 + 후기
     assert "헤어" not in labels, labels                         # '미용'만으로는 미용실로 보지 않는다
     ks = out["df"]["키워드"].tolist()
-    for k in ("대구속눈썹연장", "대구왁싱", "수성구속눈썹", "범어동왁싱", "대구브라질리언왁싱"):
+    for k in ("대구속눈썹연장", "대구왁싱", "서구속눈썹", "평리동왁싱", "대구브라질리언왁싱"):
         assert k in ks, (k, ks)
     assert "부산왁싱" not in ks and "대구맛집" not in ks and "대구로랑뷰티" not in ks, ks
-    assert ks[0] == "대구속눈썹연장"  # 검색량 순 (네일은 후기에 없어 업종으로 안 봄)
-    assert "대구네일" not in ks
-    row = out["df"].set_index("키워드").loc["범어동왁싱"]
+    assert ks[0] == "대구네일"  # 검색량 순 ('뷰티' 업장이라 네일도 뷰티 업종으로 본다)
+    assert labels[0] == "속눈썹"  # 업종에 딱 맞는 것 먼저
+    assert "달서구속눈썹" not in ks  # 서구 업장인데 달서구는 다른 구
+    row = out["df"].set_index("키워드").loc["평리동왁싱"]
     assert row["지역 단위"] == "동네" and row["분야"] == "왁싱"
 
 

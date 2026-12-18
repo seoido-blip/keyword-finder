@@ -1317,7 +1317,7 @@ def discover_place(
 #   ('대구로랑뷰티본점' → 대구속눈썹연장·대구왁싱·수성구네일 …). 블로그 글 수를 세지 않아 빠르다.
 # ---------------------------------------------------------------------------
 
-INDUSTRY_VERSION = 1
+INDUSTRY_VERSION = 2
 # (업종 이름, 이 말이 업종·업장 이름에 있으면 해당, 사람들이 지역과 함께 검색하는 서비스 단어)
 INDUSTRY_GROUPS = [
     ("속눈썹", ("속눈썹", "래쉬", "뷰티", "아이래쉬"),
@@ -1356,11 +1356,13 @@ def _industry_groups(text: str, docs: list[str]) -> list[tuple[str, list[str], i
         n_docs = sum(1 for d in nd if any(_norm(w) in d for w in services + [label]))
         if by_name or n_docs >= max(3, len(nd) // 10):
             hit.append((label, services, n_docs, by_name))
-    # 업종 이름에 직접 나온 것('속눈썹'·'네일')이 있으면 '뷰티'처럼 넓은 말로만 걸린 업종은 후기에 나올 때만 남긴다
-    direct = [h for h in hit if any(_norm(k) in t for k in h_keys(h[0]) if k not in ("뷰티", "미용"))]
+    # '미용'(예: 업종 '미용>속눈썹')으로만 걸린 미용실은 다른 업종이 맞으면 후기에 나올 때만 남긴다.
+    # 업장 이름의 '뷰티'는 뷰티 업종 전체(속눈썹·왁싱·네일 …)로 본다 (사용자 요청: 로랑뷰티 → 속눈썹연장·왁싱)
+    direct = [h for h in hit if any(_norm(k) in t for k in h_keys(h[0]) if k != "미용")]
     if direct:
         hit = [h for h in hit if h in direct or h[2] >= 3]
-    hit.sort(key=lambda h: h[2], reverse=True)
+    specific = lambda h: any(_norm(k) in t for k in h_keys(h[0]) if k not in ("뷰티", "미용"))  # noqa: E731
+    hit.sort(key=lambda h: (specific(h), h[2]), reverse=True)  # 업종에 딱 맞는 것('속눈썹') 먼저
     return [(label, services, n) for label, services, n, _ in hit]
 
 
@@ -1443,6 +1445,9 @@ def discover_industry(ad: SearchAdClient, api: OpenApiClient, query: str, min_vo
     vocab = sorted(set(svcs) | {_norm(k) for label, _, _ in groups for k in h_keys(label)} - {"뷰티"},
                    key=len, reverse=True)
     others = _other_region_names_safe(sido, "", loc_names)
+    # 같은 시·도의 다른 구 이름 ('서구' 업장인데 '달서구속눈썹'이 '서구'로 잡히지 않게)
+    from region import REGIONS
+    other_gus = {_norm(x) for g in REGIONS.get(sido, []) if g != gu for x in (g, _gu_word(g))}
     picked = []
     for k, row in rows.items():
         if row["월간 검색량"] < min_volume or (name and name in k):
@@ -1451,6 +1456,8 @@ def discover_industry(ad: SearchAdClient, api: OpenApiClient, query: str, min_vo
         w = next((v for v in vocab if v in k), None)
         if not loc or not w or any(_norm(o) in k for o in others if _norm(o) not in loc[0]):
             continue
+        if any(o in k and loc[0] in o and o != loc[0] for o in other_gus):
+            continue  # 다른 구 키워드
         field = svc_group.get(w) or next((label for label, svs, _ in groups
                                           if w in {_norm(x) for x in svs} | {_norm(x) for x in h_keys(label)}), "업종")
         picked.append({**row, "분야": field, "서비스": w, "지역 단위": loc[1]})

@@ -323,8 +323,11 @@ with st.sidebar:
                 })
                 st.success("저장했습니다.")
 
+    st.header("⚡ 분석 방식")
+    auto_all = st.checkbox("검색할 때 모든 분석을 자동으로 돌리기", value=False, key="auto_all",
+                           help="끄면 검색할 때 기본 정보만 보고, 황금·연관·지역·업장 분석은 각 탭의 버튼을 누를 때만 돌아갑니다. "
+                                "켜면 편하지만 네이버 하루 한도(25,000회)를 훨씬 빨리 씁니다.")
     st.header("🏆 황금 키워드 추천 옵션")
-    auto_disc = st.checkbox("검색할 때 자동으로 찾기", value=True)
     deep = st.checkbox("깊게 찾기 (연관의 연관까지)", value=True,
                        help="상위 연관 키워드 5개로 한 번 더 확장해 후보를 넓힙니다.")
     match_opts = {"first": "주제어(첫 단어) 포함", "all": "핵심 단어 모두 포함",
@@ -337,8 +340,6 @@ with st.sidebar:
                              help="많을수록 넓게 찾지만 오래 걸립니다(40개 ≈ 30~60초).")
     count_recent = True  # 항상 한 달(최근 30일) 기준 — 블랙키위와 같은 방식
     st.header("📍 지역 키워드 옵션")
-    auto_reg = st.checkbox("지역 키워드도 자동으로 찾기", value=True,
-                           help="검색어에 ‘대구 동구’처럼 지역이 있으면 동네·다른 구 키워드를 함께 찾습니다.")
     max_hoods = st.slider("동네·명소 키워드 최대 개수", 10, 60, 30, step=5)
 
 # ---------------------------------------------------------------- 결과 기록 (Supabase)
@@ -397,9 +398,11 @@ def ind_opts(k: str, svcs: tuple) -> tuple:
 
 def start_jobs(kw: str, qkind: str) -> dict:
     """
-    검색 한 번에 필요한 탭 분석(황금·비슷한·지역·업장)을 동시에 시작한다.
+    '모든 분석 자동' 을 켰을 때만: 검색 한 번에 필요한 탭 분석(황금·비슷한·지역·업장)을 동시에 시작한다.
     예전에는 탭이 하나 끝나야 다음 탭을 시작해서 기다리는 시간이 모두 더해졌다.
     """
+    if not auto_all:  # 기본: 탭의 버튼을 누를 때만 분석한다 (네이버 하루 한도 절약)
+        return {}
     ex, jobs = _executor(), {}
 
     def clients():
@@ -409,11 +412,10 @@ def start_jobs(kw: str, qkind: str) -> dict:
         if not cache_has(kind, opts):  # 6시간 안에 같은 분석을 했으면 그 결과를 쓴다
             jobs[kind] = (opts, ex.submit(fn))
 
-    if auto_disc:
-        go("disc", disc_opts(kw), lambda: discover(*clients(), kw, deep, match, min_volume, max_keywords, count_recent))
+    go("disc", disc_opts(kw), lambda: discover(*clients(), kw, deep, match, min_volume, max_keywords, count_recent))
     go("similar", sim_opts(kw), lambda: discover_similar(*clients(), kw, min_volume, max_keywords, count_recent))
     reg = parse_region(kw)
-    if auto_reg and qkind == "region" and not (reg and not reg["category"]):
+    if qkind == "region" and not (reg and not reg["category"]):
         go("region", reg_opts(kw), lambda: discover_region(*clients(), kw, min(min_volume, 50), max_hoods,
                                                            count_recent))
     if qkind == "place":
@@ -635,25 +637,28 @@ if submitted:
     st.session_state["qkind"] = qkind
     st.session_state["jobs"] = start_jobs(kw, qkind)
     try:
-        with st.spinner(f"‘{query.strip()}’ 분석 중… (10~30초)"):
+        with st.spinner(f"‘{query.strip()}’ 분석 중…"):
             detail = cached("detail", (query.strip(), _an.SPACING_VERSION), lambda: remembered(keyword_detail(ad, api, query.strip()), _st.rows_from_detail))
     except Exception as e:
         st.error(f"오류: {type(e).__name__} {e}")
         st.stop()
     st.session_state["detail"] = detail
+    # 탭 분석은 버튼을 눌러야 돈다. 자동을 켰거나, 6시간 안에 저장된 결과가 있으면(횟수를 안 씀) 바로 보여 준다
+    menus, svcs = (menus_of(st.session_state.get(k, "")) for k in ("place_menus", "ind_svcs"))
     st.session_state["disc_df"] = None
     st.session_state["disc_opts"] = None
-    st.session_state["run_disc"] = auto_disc
+    st.session_state["run_disc"] = auto_all or cache_has("disc", disc_opts(kw))
     st.session_state["reg_out"] = None
     st.session_state["reg_opts"] = None
     st.session_state["is_place"] = is_place
-    st.session_state["run_reg"] = auto_reg and qkind == "region"  # 지역·명소 + 업종일 때만
+    st.session_state["run_reg"] = (auto_all and qkind == "region") or cache_has("region", reg_opts(kw))
     st.session_state["place_out"] = None
     st.session_state["place_opts"] = None
-    st.session_state["run_place"] = is_place
+    st.session_state["run_place"] = (auto_all and is_place) or cache_has("place", place_opts(kw, menus))
+    st.session_state["run_ind"] = (auto_all and is_place) or cache_has("industry", ind_opts(kw, svcs))
     st.session_state["sim_out"] = None
     st.session_state["sim_opts"] = None
-    st.session_state["run_sim"] = True  # 연관 키워드는 언제나 함께 찾는다
+    st.session_state["run_sim"] = auto_all or cache_has("similar", sim_opts(kw))
 
 detail = st.session_state.get("detail")
 if not detail:
@@ -668,6 +673,11 @@ tab1, tab2, tab7, tab8, tab6, tab4, tab5, tab3 = st.tabs(["기본 정보", "🏆
 # ---------------------------------------------------------------- 탭1: 기본 정보
 with tab1:
     st.markdown(f"### {escape(detail['keyword'])}")
+    if not auto_all:
+        more = {"place": "**🏪 업장 키워드** 탭에서 이 업장에 맞는 키워드를",
+                "region": "**📍 지역 키워드** 탭에서 근처 동네 키워드를"}.get(
+            st.session_state.get("qkind"), "**🏆 황금 키워드 추천** 탭에서 글이 적고 검색 많은 키워드를")
+        st.caption(f"👉 더 깊게 보려면 {more} 찾아보세요. 각 탭의 빨간 버튼을 누를 때만 분석합니다.")
     lvl_total, col_total = sat_level(detail["sat"]["전체"])
     g_color = {"A": "#12b886", "B": "#40c057", "C": "#fab005", "D": "#fd7e14", "E": "#fa5252"}[detail["grade"]]
     m1, m2, m3, m4 = st.columns(4)
@@ -947,6 +957,8 @@ with tab4:
                 st.session_state["reg_out"] = out if out is not None else {"region": None}
                 st.session_state["reg_opts"] = ropts
                 st.rerun()
+            else:
+                st.caption("같은 지역의 동네·명소 키워드와 다른 구·군 키워드를 찾아 비교합니다. (1~3분)")
 
         out = st.session_state.get("reg_out")
         if rfresh and out is not None and out.get("region") is None:
@@ -1021,7 +1033,8 @@ with tab5:
     iopts = ind_opts(detail["keyword"], menus_of(svc_text))
     ifresh = st.session_state.get("ind_out") is not None and st.session_state.get("ind_opts") == iopts
     if not ifresh:
-        if st.button("🔥 업종 인기 키워드 찾기", type="primary", key="ind_go") or st.session_state.get("run_place"):
+        run_now = st.session_state.pop("run_ind", False)
+        if st.button("🔥 업종 인기 키워드 찾기", type="primary", key="ind_go") or run_now:
             try:
                 pre = take_job("industry", iopts, "업종 인기 키워드 찾는 중…")
                 with st.spinner("업종 인기 키워드 찾는 중…"):

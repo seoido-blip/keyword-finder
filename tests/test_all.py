@@ -18,6 +18,7 @@ from naver_api import OpenApiClient, SearchAdClient  # noqa: E402
 from region import extract_neighborhoods, keyword_forms, parse_region  # noqa: E402
 
 # 테스트에서는 기다리지 않는다
+_real_sleep = naver_api.time.sleep
 naver_api.time.sleep = lambda *_: None
 naver_api.USE_CACHE = False  # 테스트마다 가짜 응답이 달라서 저장 결과를 쓰지 않는다
 analyzer.time.sleep = lambda *_: None
@@ -851,6 +852,80 @@ def test_storage_rows():
         config.save_env({"NAVER_AD_API_KEY": "b"}, env)
         v = config.load_env(env)
         assert v["NAVER_AD_API_KEY"] == "b" and v["SUPABASE_URL"] == "https://x.supabase.co" and v["SUPABASE_KEY"] == "k"
+
+
+def test_app_runs_analysis_only_on_button():
+    """화면: 검색만 하면 기본 정보만, 탭 분석은 버튼을 누를 때만 돈다. '모두 자동'을 켜면 예전처럼 함께 돈다."""
+    try:
+        from streamlit.testing.v1 import AppTest
+    except ImportError:
+        return
+    import requests
+    calls = []
+    fake = FakeNaver({"맥립스틱": (3000, 9000), "맥립스틱추천": (500, 1500)},
+                     {"맥립스틱": ["맥립스틱", "맥립스틱추천"]}, lambda q: 5000, recent={"맥립스틱": 60, "맥립스틱추천": 3})
+
+    def get(self, url, params=None, **kw):
+        calls.append(url)
+        if "/local" in url:
+            return R({"total": 0, "items": []})
+        return fake.get(url, params=params)
+
+    def post(self, url, **kw):
+        calls.append(url)
+        return R({"results": [{"data": []}]})
+
+    old = requests.Session.get, requests.Session.post
+    no_sleep, naver_api.time.sleep = naver_api.time.sleep, _real_sleep  # 화면 시험기는 진짜 sleep 이 필요하다
+    requests.Session.get, requests.Session.post = get, post
+    try:
+        path = os.path.join(os.path.dirname(__file__), "..", "app.py")
+
+        def start():
+            at = AppTest.from_file(path, default_timeout=20)
+            for k in ["NAVER_AD_API_KEY", "NAVER_AD_SECRET_KEY", "NAVER_AD_CUSTOMER_ID", "NAVER_CLIENT_ID",
+                      "NAVER_CLIENT_SECRET"]:
+                at.secrets[k] = "1"
+            return at.run()
+
+        def search(at):
+            at.text_input(key="q").set_value("맥 립스틱")
+            next(b for b in at.button if b.label == "🔍 분석").click()
+            at.run()
+            assert not at.exception, at.exception
+
+        def state(at, k):
+            return at.session_state[k] if k in at.session_state else None
+
+        at = start()
+        naver_api._CACHE.clear(), naver_api._KW_CACHE.clear()
+        calls.clear()
+        search(at)
+        basic = len(calls)
+        assert at.session_state["detail"] and basic < 45, basic
+        for k in ["disc_df", "sim_out", "reg_out", "place_out", "ind_out"]:
+            assert state(at, k) is None, k
+        assert not at.session_state["jobs"]
+        labels = [b.label for b in at.button]
+        for b in ["🏆 황금 키워드 찾기", "🔁 연관 키워드 찾기", "📍 지역 키워드 찾기", "🏪 업장 키워드 찾기",
+                  "🔥 업종 인기 키워드 찾기"]:
+            assert b in labels, b
+        # 황금 버튼 → 황금만 돈다
+        next(b for b in at.button if b.label == "🏆 황금 키워드 찾기").click()
+        at.run()
+        assert not at.exception and state(at, "disc_df") is not None and state(at, "sim_out") is None
+        # 같은 키워드를 다시 검색하면 저장된 황금 결과는 바로 보인다
+        search(at)
+        assert state(at, "disc_df") is not None and state(at, "sim_out") is None
+        # 모두 자동을 켜면 연관 키워드도 함께
+        at.checkbox(key="auto_all").check()
+        at.run()
+        search(at)
+        assert state(at, "sim_out") is not None
+        print(f"     (기본 검색 한 번에 네이버 호출 {basic}번)")
+    finally:
+        requests.Session.get, requests.Session.post = old
+        naver_api.time.sleep = no_sleep
 
 
 if __name__ == "__main__":
